@@ -90,7 +90,9 @@ def test_change_entity_transform_ready_after_stats():
     pure = lc._compute_pure_board_face(
         gs.get_overlay_board(2), 2, [], False,
     )
-    assert pure == 10, f"expected overflow 10 after transform, got {pure}"
+    # 已在场、本回合未攻击的随从被变形后仍可攻击（解析器保留 NUM_TURNS_IN_PLAY，
+    # 见 test_transform_ntp_board）：12/7 先打脸 12，回合结束攻击 5/2 溢出 10。
+    assert pure == 22, f"expected 12 face + 10 end-turn overflow after transform, got {pure}"
     print("OK change_entity transform_ready", pure)
 
 

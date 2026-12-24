@@ -81,7 +81,12 @@ def test_gap_deathrattle_registered():
 
 def test_gap_end_turn_registered():
     sections = _parse_gap_sections()
-    missing = [cid for cid in sections.get("end_turn", []) if cid not in END_TURN_BY_CARD]
+    from hdt_python.arena_season_bulk import END_TURN_INTENTIONALLY_UNREGISTERED
+
+    missing = [
+        cid for cid in sections.get("end_turn", [])
+        if cid not in END_TURN_BY_CARD and cid not in END_TURN_INTENTIONALLY_UNREGISTERED
+    ]
     assert not missing, f"回合结束未注册: {missing}"
 
 

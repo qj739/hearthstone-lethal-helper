@@ -113,7 +113,7 @@ class HearthstoneTracker:
 
         # 影响场面/攻击/斩杀的标签
         self._overlay_tags = {
-            "ZONE", "ATK", "479", "4472", "HEALTH", "DAMAGE", "DURABILITY", "EXHAUSTED",
+            "ZONE", "ATK", "4472", "HEALTH", "DAMAGE", "DURABILITY", "EXHAUSTED",
             "NUM_ATTACKS_THIS_TURN", "NUM_TURNS_IN_PLAY", "RESOURCES", "1196", "JUST_PLAYED",
             "TAG_SCRIPT_DATA_NUM_1", "CARDTYPE", "FROZEN", "CANT_ATTACK",
             "WINDFURY", "MEGA_WINDFURY", "MAX_NUM_ATTACKS", "CHARGE", "RUSH",
@@ -226,7 +226,7 @@ class HearthstoneTracker:
                 self._overlay_dirty = True
             if tag in (
                 "ZONE", "NUM_ATTACKS_THIS_TURN", "RESOURCES", "EXHAUSTED",
-                "ATK", "479", "HEALTH", "DAMAGE", "1196", "JUST_PLAYED",
+                "ATK", "HEALTH", "DAMAGE", "1196", "JUST_PLAYED",
                 "TURN", "CURRENT_PLAYER",
             ):
                 self._console_dirty = True

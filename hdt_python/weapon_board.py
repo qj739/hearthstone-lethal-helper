@@ -50,7 +50,7 @@ def ensure_weapon_def(card: "Entity") -> Optional[BoardSpellDef]:
     existing = get_weapon_def(cid)
     if existing is not None:
         return existing
-    atk = max(1, int(card.atk or card.tags.get("ATK", 0) or card.tags.get("479", 0) or 1))
+    atk = max(1, int(card.atk or card.tags.get("ATK", 0) or 1))
     dur = int(getattr(card, "current_durability", 0) or 0)
     if dur <= 0:
         dur = max(1, int(card.health or card.tags.get("HEALTH", 0) or 1))

@@ -94,18 +94,15 @@ def hero_weapon_can_face(
 
 def effective_attack_from_tags(tags: dict) -> int:
     """
-    从实体 tags 读取当前攻击力。
-    ATK 与 479 可能不同步（BUFF 后常见 479 已更新、ATK 仍为牌面攻），取较大值。
-    4472 可能滞后或为亡语脚本数据，仅作兜底。
+    从实体 tags 读取当前攻击力：以 ATK（GameTag 47）为准。
+
+    不使用 tag 479：它不在 HearthSim 公开的 GameTag 枚举里，含义不明，
+    在魔法智慧之球等武器上会是耐久值，按攻击力读会虚高。
+    4472 可能滞后或为亡语脚本数据，仅在没有 ATK 时兜底。
     """
     v_atk = tags.get("ATK")
-    v479 = tags.get("479")
-    if v_atk is not None and v479 is not None:
-        return _clamp_attack(max(int(v_atk), int(v479)))
     if v_atk is not None:
         return _clamp_attack(v_atk)
-    if v479 is not None:
-        return _clamp_attack(v479)
 
     v4472 = tags.get("4472")
     if v4472 is not None and v4472 > 0:
@@ -294,15 +291,6 @@ def _weapon_std_attack(entity: "Entity") -> int:
         if raw == INFINITE_ATK:
             return INFINITE_ATK
         return _clamp_attack(raw)
-    v479 = tags.get("479")
-    if v479 is not None:
-        raw = int(v479)
-        if raw == INFINITE_ATK:
-            return INFINITE_ATK
-        atk = _clamp_attack(raw)
-        if _printed_minion_attack(cid) <= 0:
-            return 0
-        return atk
     if entity.atk:
         if entity.atk == INFINITE_ATK:
             return INFINITE_ATK
@@ -317,8 +305,7 @@ def _std_attack(entity: "Entity", game_state: Optional["GameState"] = None) -> i
     """
     标准攻击力（含 BUFF；衍生物 HIDE_STATS 且无攻时返回 0）。
 
-    对齐 HDT BoardCard：以实体 ATK tag 为准（effective_attack_from_tags 在 ATK/479
-    不同步时取较大值）。附魔攻加成仅在「运行时攻仍低于牌面身材」时叠加
+    对齐 HDT BoardCard：以实体 ATK tag 为准（不读含义不明的 tag 479）。附魔攻加成仅在「运行时攻仍低于牌面身材」时叠加
     （tag 尚未写入完整基础攻）。若 ATK 已达到牌面攻，视为已同步（含「变为 N」
     后再叠光环的情形），不再 printed+附魔，避免吸血蚊等被雷欧克/巴加斯特重复加攻。
     """
@@ -1211,8 +1198,9 @@ def hero_weapon_strike_damage(
 ) -> int:
     """英雄单次打脸伤害。
 
-    有武器时以武器攻为底；若英雄 ATK 更高（团队之灵光环、恶魔之爪等已写入
-    英雄 ATK），取较大值。埃提耶识等英雄 479 未同步时仍能靠武器攻兜底。
+    英雄 ATK 与武器 ATK 分别读取、取较大值：英雄 ATK 已含武器攻与临时加攻
+    （团队之灵光环、恶魔之爪等），英雄 ATK 未同步时（埃提耶识等）靠武器 ATK 兜底。
+    两者不相加，否则武器攻会算两次。
 
     team_spirit_count：场上团队之灵数。若英雄 ATK 相对武器的超额攻击
     尚未覆盖光环 +2×N，则补足缺失部分，避免漏算。

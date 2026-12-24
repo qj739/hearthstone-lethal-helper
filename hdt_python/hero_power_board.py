@@ -381,6 +381,33 @@ def apply_all_usable_hero_powers(
         used_eids.add(entity.entity_id)
         names.append(defn.name)
         used = True
+    if not used:
+        # 与 usable_hero_power 一致的兜底：灭世者「无情」等技能实体尚未进 PLAY、
+        # 或手牌变身英雄时按英雄卡推断。只看 PLAY 实体会让「可用」与「实际施放」不一致。
+        budget = 10**9 if mana_left is None else mana_left
+        row = _inferred_hero_power_row(gs, player_id, budget, next_turn=next_turn)
+        if row is None:
+            row = _hand_transform_hero_power_row(gs, player_id, budget)
+        if row is not None:
+            _entity, defn, mana_need = row
+            hp_res = defn.apply(
+                list(taunts or []),
+                fighters,
+                mult=1,
+                enemy_shield=enemy_shield,
+                gs=gs,
+                player_id=player_id,
+                next_turn_preview=next_turn,
+            )
+            total.direct_face_damage += int(hp_res.direct_face_damage or 0)
+            total.battlecry_face_damage += int(hp_res.battlecry_face_damage or 0)
+            total.self_hero_heal += int(hp_res.self_hero_heal or 0)
+            if hp_res.broke_enemy_hero_shield:
+                total.broke_enemy_hero_shield = True
+            if mana_left is not None:
+                mana_left -= mana_need
+            names.append(defn.name)
+            used = True
     return used, mana_left, names, total, corpses_left
 
 

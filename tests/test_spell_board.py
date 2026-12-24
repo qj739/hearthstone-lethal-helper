@@ -5,6 +5,8 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _testutil import fill_deck  # noqa: E402
 
 from hdt_python.power_parser import GameState
 from hdt_python.lethal_checker import LethalChecker
@@ -20,6 +22,7 @@ def _hero(gs, eid, pid, mana=10, used=0):
     h.tags["RESOURCES"] = mana
     h.tags["RESOURCES_USED"] = used
     gs.hero_entity_ids[pid] = eid
+    fill_deck(gs, pid)
     return h
 
 
@@ -2322,7 +2325,7 @@ def test_p2_precise_shot_powered_up():
 
 
 def test_p2_precise_shot_taunt_only():
-    """精确射击：有嘲时只点嘲讽，不打非嘲随从。"""
+    """精确射击：有嘲讽也可直接打脸；无我方随从时打脸最优，不打任何随从。"""
     from hdt_python.spell_board import get_board_spell_def, apply_spell_sequence
 
     taunts = [
@@ -2337,8 +2340,9 @@ def test_p2_precise_shot_taunt_only():
     assert defn is not None
 
     res = apply_spell_sequence(taunts, [], [(defn, 2, spell)], enemy_shield=False)
-    assert res.direct_face_damage == 0
-    assert taunts[0]["health"] == 2
+    # 法术可穿嘲打脸（e39ad02）；本例无我方随从，主目标打脸最优
+    assert res.direct_face_damage == 3
+    assert taunts[0]["health"] == 5
     assert taunts[1]["health"] == 1
     print("OK p2 precise shot taunt only")
 
@@ -2433,7 +2437,8 @@ def test_p1_broxigar_interleave_face():
     total = checker.overlay_board_face_damage()
     note = checker.overlay_spell_note()
     assert total == 6, f"expected 6 face from broxigar interleave, got {total}"
-    assert "法术穿插" in note, f"expected spell interleave note, got {note!r}"
+    # 先法后攻（奋战清 1/1 → 3/3 换 2/2 → 6/6 打脸）与法术穿插同为 6，选更简单的顺序即可
+    assert "布洛克斯加的奋战" in note and ("法术穿插" in note or "先法后攻" in note), note
     print("OK p1 broxigar interleave", total, note)
 
 
@@ -2939,10 +2944,11 @@ def test_p0_arcane_flow_combined_taunt_or_face_plus_aoe():
          "spell_immune": False, "taunt": False, "zone_pos": 2},
     ]
     res = apply_spell_sequence(taunts, [], [(defn, 4, None)], enemy_shield=False)
-    assert taunts[0]["health"] == 1
+    # 法术可穿嘲打脸（e39ad02）；本例无我方随从，主目标打脸最优：单点 4 打脸 + 全体敌人 2
+    assert taunts[0]["health"] == 3
     living_non_taunt = [t for t in taunts if not t.get("taunt") and t.get("health", 0) > 0]
     assert len(living_non_taunt) == 1 and living_non_taunt[0]["health"] == 1
-    assert res.direct_face_damage == 2
+    assert res.direct_face_damage == 6
     print("OK p0 arcane flow combined taunt or face plus aoe")
 
 
@@ -2960,9 +2966,10 @@ def test_p0_arcane_flow_shattered_forms():
     ]
     ts = [dict(t) for t in taunts]
     res_single = apply_spell_sequence(ts, [], [(single, 4, None)], enemy_shield=False)
-    assert ts[0]["health"] == 1
+    # 法术可穿嘲打脸（e39ad02）；本例无我方随从，主目标打脸最优
+    assert ts[0]["health"] == 5
     assert ts[1]["health"] == 3
-    assert res_single.direct_face_damage == 0
+    assert res_single.direct_face_damage == 4
 
     ts2 = [dict(t) for t in taunts]
     res_aoe = apply_spell_sequence(ts2, [], [(aoe, 4, None)], enemy_shield=False)
@@ -3078,7 +3085,9 @@ def test_p0_eulogizer_triggers_arcane_flow_recombine():
     total, _, mana_left = apply_spell_sequence_with_meta(
         [], [], [(bc, 3, bc_card)], gs=gs, player_id=1, mana_budget=10,
     )
-    assert total.direct_face_damage >= 9, f"3 eulogizer + 6 combined, got {total.direct_face_damage}"
+    # 悼词宣诵者本体的 3 点记在 battlecry_face_damage，合体法术的 6 点记在 direct_face_damage
+    face = total.direct_face_damage + total.battlecry_face_damage
+    assert face >= 9, f"3 eulogizer + 6 combined, got {face}"
     assert mana_left == 3
     print("OK p0 eulogizer triggers arcane flow recombine")
 
@@ -3645,9 +3654,9 @@ def test_p0_forests_gift_counts_exhausted_board_minions():
         [], fighters, [(gift, 3, None)],
         gs=gs, player_id=1,
     )
-    # 最高攻目标 B(4) 吃 +3/+3（含疲劳随从计入总数）
-    buffed = next(f for f in fighters if f.get("entity_id") == 2)
-    assert buffed["atk"] == 7 and buffed["health"] == 7, buffed
+    # 随从数含不能攻击的 B、C → +3/+3；加在能攻击的 A 上才有斩杀价值（6518785 起不选疲劳随从）
+    buffed = next(f for f in fighters if f.get("entity_id") == 1)
+    assert buffed["atk"] == 6 and buffed["health"] == 6, buffed
     print("OK p0 forests gift counts exhausted board minions")
 
 
@@ -3707,11 +3716,12 @@ def test_p0_malted_magma_drink_mana_budget():
     from hdt_python.spell_board import spell_sequence_mana_left, get_board_spell_def
 
     seq = [(get_board_spell_def("VAC_323"), 1, None)]
-    assert spell_sequence_mana_left(seq, 8) == 3
-    assert spell_sequence_mana_left(seq, 6) == 1
-    assert spell_sequence_mana_left(seq, 5) == 0
-    assert spell_sequence_mana_left(seq, 4) == 1
-    assert spell_sequence_mana_left(seq, 1) == 0
+    # 麦芽岩浆三杯每杯 2 费（cards.json；440d56b 把首杯从 1 修正为 2）
+    assert spell_sequence_mana_left(seq, 8) == 2  # 三杯
+    assert spell_sequence_mana_left(seq, 6) == 0  # 三杯
+    assert spell_sequence_mana_left(seq, 5) == 1  # 两杯
+    assert spell_sequence_mana_left(seq, 4) == 0  # 两杯
+    assert spell_sequence_mana_left(seq, 1) == 1  # 一杯都喝不起
     print("OK p0 malted magma mana budget")
 
 
@@ -3840,7 +3850,9 @@ def test_p0_remixed_rhapsody_emotional_hero_attack():
     total = checker.overlay_board_face_damage()
     _, board, weapon, spell, hp = checker.overlay_board_breakdown()
     assert spell == 0
-    assert board == 11
+    # 英雄 5 攻自分项拆分后记在「英雄加攻」，随从分项只含 6/6
+    assert board == 6
+    assert checker.overlay_hero_buff_face() == 5
     assert total == 11
     print("OK p0 remixed rhapsody emotional", total)
 
@@ -3909,6 +3921,7 @@ def test_moonwell_hot_coals_reduced_cost_in_tags():
     gs.in_game = True
     gs.active_player_id = 2
     _hero(gs, 66, 2, mana=7, used=0)
+    fill_deck(gs, 1)  # 对手没建英雄，也要有牌库，否则疲劳 +1
     _hand_spell(gs, 109, 2, "EDR_476", 5)
     coals = gs.get_entity(39)
     _hand_spell(gs, 39, 2, "VAC_414", 3)
@@ -4223,23 +4236,26 @@ def test_no_taunt_direct_face_excluded_from_combo_enum():
     bv = gs.get_overlay_board(1)
     fighters = checker._build_fighters(bv, 1)
     enemy = checker._build_enemy_minion_states(1)
-    combo_hand, direct_prefix, direct_face, combo_mana, _ = checker._no_taunt_direct_face_setup(
+    combo_hand, direct_prefix, direct_face, combo_mana, _, _ = checker._no_taunt_direct_face_setup(
         plays, 10, spell_mult=1, defender_shield=False, player_id=1, opp_taunts=[],
     )
-    assert len(direct_prefix) >= 4, "火球/熔岩/传送门等应作为直伤前缀"
+    # 纯直伤（火球/传送门/灼烧之风）作为前缀，不进 combo 枚举。
+    # 熔岩涌流现归「清场+打脸」、迅疾连射为后加入 bench 的牌，二者留在 combo 里。
+    prefix_names = {step[0].name for step in direct_prefix}
+    assert {"火球术", "火焰之地传送门", "灼烧之风"} <= prefix_names, prefix_names
     assert direct_face > 0
-    assert all(
-        defn.name in ("苏打火山", "夕阳漫射")
-        for _, defn, _ in combo_hand
-    ), [(d.name if hasattr(d,'name') else _, defn.name, _) for _, defn, _ in combo_hand]
+    combo_names = {defn.name for _, defn, _ in combo_hand}
+    assert not (combo_names & prefix_names), (combo_names, prefix_names)
     seqs = checker._enumerate_spells_for_search(
         combo_hand, combo_mana,
         enemy_minions=enemy, fighters=fighters,
         spell_mult=1, defender_shield=False, player_id=1,
     )
-    assert len(seqs) <= 8, f"combo 枚举应远小于 136，实际 {len(seqs)}"
-    full_combo = [s for s in seqs if len(s) == 2]
-    assert len(full_combo) == 1
+    # 不剥离直伤时为 136 条；现 combo 里有 4 张（原 2 张），上限按比例放宽
+    assert len(seqs) <= 32, f"combo 枚举应远小于 136，实际 {len(seqs)}"
+    assert all(
+        defn.name not in prefix_names for seq in seqs for defn, _, _ in seq
+    ), "直伤前缀不应出现在 combo 序列里"
     print("OK no taunt direct face excluded from combo")
 
 
@@ -4539,7 +4555,8 @@ def test_hand_charge_with_spell_mana_budget():
 def test_p0_battlecry_registered():
     from hdt_python.battlecry_board import BOARD_BATTLECRY, get_battlecry_def
 
-    assert len(BOARD_BATTLECRY) == 65
+    # 注册数量随新卡增长，只要求不少于 P0 初版的 65 张
+    assert len(BOARD_BATTLECRY) >= 65
     assert get_battlecry_def("RLK_867") is not None
     assert get_battlecry_def("TOY_101") is not None
     assert get_battlecry_def("EDR_464") is not None
@@ -4637,7 +4654,7 @@ def test_p0_night_elf_huntress_one_taunt_rest_face():
     ]
     defn = get_battlecry_def("TOY_101")
     res = apply_spell_sequence(taunts, [], [(defn, 5, None)], enemy_shield=False)
-    assert res.direct_face_damage == 3
+    assert res.battlecry_face_damage == 3  # 战吼打脸自分项拆分后记在 battlecry_face_damage
     assert not any(t.get("entity_id") == 1 for t in taunts)
     print("OK night elf huntress one taunt rest face")
 
@@ -4654,7 +4671,7 @@ def test_p0_night_elf_huntress_three_taunts_highest_hp():
     ]
     defn = get_battlecry_def("TOY_101")
     res = apply_spell_sequence(taunts, [], [(defn, 5, None)], enemy_shield=False)
-    assert res.direct_face_damage == 3
+    assert res.battlecry_face_damage == 3  # 战吼打脸自分项拆分后记在 battlecry_face_damage
     by_id = {t["entity_id"]: t for t in taunts}
     assert 1 not in by_id
     assert by_id[2]["health"] == 2
@@ -4673,7 +4690,7 @@ def test_p0_night_elf_huntress_no_taunt_distinct_targets():
     ]
     defn = get_battlecry_def("TOY_101")
     res = apply_spell_sequence(taunts, [], [(defn, 5, None)], enemy_shield=False)
-    assert res.direct_face_damage == 3
+    assert res.battlecry_face_damage == 3  # 战吼打脸自分项拆分后记在 battlecry_face_damage
     print("OK night elf huntress no taunt distinct targets")
 
 
@@ -4762,11 +4779,11 @@ def test_p0_amber_whelp_requires_powered_up():
 
     defn = get_battlecry_def("RLK_915")
     res = apply_spell_sequence([], [], [(defn, 3, card)], enemy_shield=False)
-    assert res.direct_face_damage == 0
+    assert res.battlecry_face_damage == 0  # 战吼打脸自分项拆分后记在 battlecry_face_damage
 
     card.tags["POWERED_UP"] = 1
     res2 = apply_spell_sequence([], [], [(defn, 3, card)], enemy_shield=False)
-    assert res2.direct_face_damage == 3
+    assert res2.battlecry_face_damage == 3  # 战吼打脸自分项拆分后记在 battlecry_face_damage
     print("OK amber whelp requires powered up")
 
 
@@ -4807,7 +4824,9 @@ def test_p0_dunk_tank_corrupted_aoe():
     card.tags["CORRUPTED_CARD"] = 1
     defn = get_board_spell_def("DMF_701t")
     res = apply_spell_sequence(taunts, [], [(defn, 4, card)], enemy_shield=False)
-    assert res.direct_face_damage == 0
+    # 法术可穿嘲打脸（e39ad02）；本例无我方随从，主目标打脸最优；腐蚀 AOE 只打随从
+    assert res.direct_face_damage == 4
+    assert taunts[0]["health"] == 2 and taunts[1]["health"] == 1
     print("OK dunk tank corrupted aoe")
 
 
@@ -4826,7 +4845,7 @@ def test_p0_dunk_tank_corrupted_face_four():
 
 
 def test_p0_dunk_tank_corrupted_aoe_only_hits_minions():
-    """腐蚀深水炸弹有嘲讽时：主目标打随从，AOE 不额外对英雄 2。"""
+    """腐蚀深水炸弹：主目标可打脸 4，AOE 只打随从、不额外对英雄 2。"""
     from hdt_python.spell_board import (
         _SyntheticSpellCard, apply_spell_sequence, get_board_spell_def,
     )
@@ -4836,7 +4855,9 @@ def test_p0_dunk_tank_corrupted_aoe_only_hits_minions():
     card.tags["CORRUPTED_CARD"] = 1
     defn = get_board_spell_def("DMF_701t")
     res = apply_spell_sequence(taunts, [], [(defn, 4, card)], enemy_shield=False)
-    assert res.direct_face_damage == 0
+    # 法术可穿嘲打脸（e39ad02）；本例无我方随从，主目标打脸最优；若 AOE 误打英雄会是 6
+    assert res.direct_face_damage == 4
+    assert taunts[0]["health"] == 8
     print("OK dunk tank corrupted aoe only hits minions")
 
 
@@ -4851,7 +4872,7 @@ def test_p0_swipe_no_taunt_face_four():
 
 
 def test_p0_swipe_one_taunt_splash_face():
-    """横扫：主目标打嘲讽 4，其余敌人各 1（含英雄）。"""
+    """横扫：主目标 4 打脸，其余敌人（随从）各 1。"""
     from hdt_python.spell_board import apply_spell_sequence, get_board_spell_def
 
     taunts = [
@@ -4860,7 +4881,9 @@ def test_p0_swipe_one_taunt_splash_face():
     ]
     swipe = get_board_spell_def("CS2_012")
     res = apply_spell_sequence(taunts, [], [(swipe, 3, None)], enemy_shield=False)
-    assert res.direct_face_damage == 1
+    # 法术可穿嘲打脸（e39ad02）；本例无我方随从，主目标打脸最优
+    assert res.direct_face_damage == 4
+    assert taunts[0]["health"] == 4 and taunts[1]["health"] == 2
     print("OK swipe one taunt splash face")
 
 
@@ -4894,7 +4917,8 @@ def test_p0_dunk_tank_corrupts_in_sequence():
         enemy_shield=False,
     )
     assert dunk_card.card_id == "DMF_701t"
-    assert res.direct_face_damage == 4
+    # 月亮井 4 打脸 + 腐蚀深水炸弹 4 打脸（法术可穿嘲打脸（e39ad02）；本例无我方随从，主目标打脸最优）
+    assert res.direct_face_damage == 8
     print("OK dunk tank corrupts in sequence")
 
 
@@ -5052,7 +5076,9 @@ def test_p0_bunker_sergeant_interleaved_four_taunts_six_face():
     assert total == 6, (total, board, spell, checker.overlay_spell_note())
     assert board == 6
     assert spell == 0
-    assert "穿插" in checker.overlay_spell_note()
+    # 先法后攻（中士战吼清 3×1/1、1/2 剩 1 血 → 1/1 换掉 → 6/6 打脸）同样是 6
+    note = checker.overlay_spell_note()
+    assert "碉堡中士" in note and ("穿插" in note or "先法后攻" in note), note
     print("OK bunker sergeant interleaved four taunts six face")
 
 
@@ -5301,7 +5327,7 @@ def test_p0_hero_power_mage_fireblast_face_no_taunt():
 
 
 def test_p0_hero_power_mage_fireblast_clears_taunt():
-    """火焰冲击：有嘲讽时 1 伤解嘲，不打脸。"""
+    """火焰冲击：无我方随从时，有嘲讽也直接打脸 1（解嘲 + 随从打脸见 test_spell_clears_taunt_for_lethal）。"""
     gs = GameState()
     gs.local_player_id = 1
     gs.opponent_player_id = 2
@@ -5315,8 +5341,9 @@ def test_p0_hero_power_mage_fireblast_clears_taunt():
     checker = LethalChecker(gs)
     total = checker.overlay_board_face_damage()
     _, minion_board, weapon_board, spell, hp = checker.overlay_board_breakdown()
-    assert total == 0, (total, minion_board, weapon_board, spell, hp)
-    assert hp == 0
+    # 法术可穿嘲打脸（e39ad02）；本例无我方随从，主目标打脸最优
+    assert total == 1, (total, minion_board, weapon_board, spell, hp)
+    assert hp == 1
     print("OK mage fireblast clears taunt")
 
 
@@ -5912,7 +5939,7 @@ def test_p0_hero_power_hunter_steady_shot_through_taunt():
 
 
 def test_p0_buffed_bear_mace_equipped_479_over_base_atk():
-    """巨熊之槌 BUFF 后 479=6、ATK 仍为 4 时，场攻应计 6 武器伤。"""
+    """巨熊之槌 ATK=4、479=6：以 ATK 为准计 4 武器伤（不读含义不明的 tag 479）。"""
     gs = GameState()
     gs.local_player_id = 1
     gs.opponent_player_id = 2
@@ -5930,8 +5957,8 @@ def test_p0_buffed_bear_mace_equipped_479_over_base_atk():
     checker = LethalChecker(gs)
     total = checker.overlay_board_face_damage()
     _, _, weapon_board, _, _ = checker.overlay_board_breakdown()
-    assert total == 6, (total, weapon_board)
-    assert weapon_board == 6
+    assert total == 4, (total, weapon_board)
+    assert weapon_board == 4
     print("OK buffed bear mace equipped six atk")
 
 
@@ -6121,7 +6148,8 @@ def test_sunspot_dragon_quickdraw_face_six():
     total = checker.overlay_board_face_damage()
     pure, board, weapon, spell, hp = checker.overlay_board_breakdown()
     assert total == 6, (total, board, weapon, spell, hp, checker.overlay_spell_note())
-    assert spell == 6 and board == 0
+    # 快枪 6 伤是战吼打脸，记在战吼分项
+    assert checker.overlay_battlecry_face() == 6 and board == 0
     print("OK sunspot dragon quickdraw face six", total)
 
 
@@ -6220,9 +6248,9 @@ def test_p0_rush_ruststeed_raider_taunt_clear():
 
     checker = LethalChecker(gs)
     total = checker.overlay_board_face_damage()
-    # v1 缺口：手牌 BT_720 嘲讽突袭解场 + 4/4 打脸尚未进 overlay 搜索
-    assert total == 0, (total, checker.overlay_board_breakdown(), checker.overlay_spell_note())
-    print("OK rush ruststeed raider (v1 pending)", total)
+    # 手牌 BT_720 突袭解掉 5/5 嘲讽后 4/4 打脸（v1 时是缺口，断言 0；现已接入）
+    assert total == 4, (total, checker.overlay_board_breakdown(), checker.overlay_spell_note())
+    print("OK rush ruststeed raider", total)
 
 
 def test_p0_spammy_arcanist_repeat_on_death():
@@ -6553,10 +6581,10 @@ def test_eudora_mutagenic_injection_buff_face():
     checker = LethalChecker(gs)
     total = checker.overlay_board_face_damage()
     _, board, weapon, spell, hp = checker.overlay_board_breakdown()
-    # v1：变异注射 buff 场面随从未进 overlay（当前仅计原 2/2 场攻）
-    assert total == 2, (total, board, weapon, spell, hp)
-    assert board == 2
-    print("OK eudora mutagenic (v1 partial)", total)
+    # 2/2 变 6/6 后打脸 6（v1 时 buff 未进 overlay，断言 2；现已接入）
+    assert total == 6, (total, board, weapon, spell, hp)
+    assert board == 6
+    print("OK eudora mutagenic", total)
 
 
 def test_eudora_gnomish_army_knife_face():

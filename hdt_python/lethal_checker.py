@@ -53,7 +53,11 @@ from .spell_board import (
     entity_is_dragon,
     entity_is_beast,
     SpellApplyResult,
+    spell_sequence_has_unaffordable,
     spell_sequence_transposition_key,
+    SpellTargetPlan,
+    current_spell_target_plan,
+    spell_target_plan,
     get_board_spell_def,
     spell_effective_cost,
     sequence_uses_random,
@@ -240,12 +244,18 @@ class LethalChecker:
             self._mc_cache = {}
             self._mc_run_count = 0
             self._enum_apply_cache = {}
+            self._taunt_clear_memo = {}
+            self._utility_slack_cache = {}
+            self._overlay_best_target_plan = None
+            self._branch_pick_cache = {}
+            self.game_state._board_memo = {}
         self._lethal_budget_depth += 1
 
     def _end_lethal_budget(self) -> None:
         self._lethal_budget_depth = max(0, self._lethal_budget_depth - 1)
         if self._lethal_budget_depth == 0:
             self._lethal_deadline = None
+            self.game_state._board_memo = None
 
     def _lethal_budget_expired(self) -> bool:
         if self._lethal_timed_out:
@@ -765,7 +775,8 @@ class LethalChecker:
         mana_left = max(0, available_mana)
         spent = 0
 
-        if hero_power_name:
+        # 技能已作为一步并入序列时，序列计费会算它，不能再单独扣
+        if hero_power_name and not self._seq_has_inline_hero_power(seq):
             row = usable_hero_power(
                 self.game_state, player_id, mana_left,
                 next_turn=self._hero_power_next_turn(),
@@ -809,7 +820,7 @@ class LethalChecker:
             hero_power_name=None,
             hand_charges=hand_charges,
         )
-        if use_hp and hero_power_name:
+        if use_hp and hero_power_name and not self._seq_has_inline_hero_power(seq):
             row = usable_hero_power(
                 self.game_state, player_id, available_mana,
                 next_turn=self._hero_power_next_turn(),
@@ -817,6 +828,14 @@ class LethalChecker:
             hp_cost = row[2] if row else 0
             return spell_mana + hp_cost <= available_mana
         return spell_mana <= available_mana
+
+    @staticmethod
+    def _seq_has_inline_hero_power(seq: Optional[List]) -> bool:
+        """序列里是否含并入的英雄技能步骤（火冲等，自带费用）。"""
+        return any(
+            getattr(card, "cardtype", None) == "HERO_POWER"
+            for _defn, _cost, card in (seq or [])
+        )
 
     def _turn_lethal_mana_ok(
         self,
@@ -1760,13 +1779,13 @@ class LethalChecker:
     ) -> int:
         """当前场面下最优攻击/打脸 + 回合结束的上界总伤（供突袭换随从择优）。"""
         if self._should_consider_hold_attack(fs):
-            outcomes = [
-                self._finish_hold_attack_subset_line_inner(
-                    enemy, fs, subset, spell_face, hp_direct, defender_shield, rng=rng,
-                )
-                for subset in self._attack_subset_eids_list(fs)
-            ]
-            return max(outcomes, key=lambda x: x[0])[0]
+            return self._decide_then_roll(
+                lambda subset, r: self._finish_hold_attack_subset_line_inner(
+                    enemy, fs, subset, spell_face, hp_direct, defender_shield, rng=r,
+                ),
+                self._attack_subset_eids_list(fs),
+                rng,
+            )[0]
         living_taunts = self._living_taunt_states(enemy)
         if living_taunts:
             clear_face, _, can_clear = self._simulate_taunt_clear_from_state(
@@ -1802,10 +1821,13 @@ class LethalChecker:
         """法术/战吼后：突袭随从先换敌方随从，再进入常规攻击阶段。"""
         from .combat_sim import exhaust_rush_on_enemy_minions
 
+        # 选突袭目标是「掷骰前」的决定：打分用确定性结算（rng=None），
+        # 既不偷看随机结果，也免得每次 MC 试验重复跑带随机的打分
+        del rng
         return exhaust_rush_on_enemy_minions(
             fs, enemy, defender_shield,
             score_after=lambda f, e: self._peak_line_face_after_state(
-                e, f, spell_face, hp_direct, defender_shield, rng=rng,
+                e, f, spell_face, hp_direct, defender_shield, rng=None,
             ),
         )
 
@@ -1997,25 +2019,20 @@ class LethalChecker:
                 rng=rng,
             )
         self._add_playable_hand_charges(fs, charges, mana_left)
-        spell_face = spell_res.direct_face_damage
+        spell_face, hp_direct = self._split_inline_hero_power_face(spell_res, hp_direct)
         battlecry_face = spell_res.battlecry_face_damage
         spell_component = spell_face + battlecry_face
         spell_ls = int(spell_res.opponent_lifesteal_heal or 0)
         if self._should_consider_hold_attack(fs):
-            outcomes = [
-                self._finish_hold_attack_subset_line(
-                    enemy, fs, subset, spell_component, hp_direct, defender_shield, rng=rng,
-                )
-                for subset in self._attack_subset_eids_list(fs)
-            ]
-            return max(
-                (
-                    self._attach_lifesteal(
-                        o, spell_ls, enemy_board=enemy, battlecry_face=battlecry_face,
-                    )
-                    for o in outcomes
+            return self._decide_then_roll(
+                lambda subset, r: self._attach_lifesteal(
+                    self._finish_hold_attack_subset_line(
+                        enemy, fs, subset, spell_component, hp_direct, defender_shield, rng=r,
+                    ),
+                    spell_ls, enemy_board=enemy, battlecry_face=battlecry_face,
                 ),
-                key=lambda x: x[0],
+                self._attack_subset_eids_list(fs),
+                rng,
             )
 
         fs, enemy = self._exhaust_rush_on_enemies(
@@ -2054,12 +2071,19 @@ class LethalChecker:
                     enemy_board=enemy,
                     battlecry_face=battlecry_face,
                 )
-            spell_face = self._spell_face_including_stolen(fs, spell_face, defender_shield)
-            # clear_face 已是清嘲后最优剩余打脸；攻击已耗尽，勿再 split 重算
-            minion_board = clear_face
-            weapon_board = 0
-            hero_buff_board = 0
-            hp_board = hp_direct
+            # clear_face 已是清嘲后最优剩余打脸；攻击已耗尽，勿再 split 重算。
+            # 按清嘲搜索记下的来源拆分（旧实现整笔记入随从：武器/偷来的随从打脸显示错位）
+            parts = getattr(self, "_last_taunt_clear_parts", None)
+            if parts is not None and sum(parts) == clear_face:
+                minion_board, weapon_board, hero_buff_board, hp_part, stolen_part = parts
+                spell_face = spell_face + stolen_part
+                hp_board = hp_direct + hp_part
+            else:
+                spell_face = self._spell_face_including_stolen(fs, spell_face, defender_shield)
+                minion_board = clear_face
+                weapon_board = 0
+                hero_buff_board = 0
+                hp_board = hp_direct
             total = (
                 minion_board + weapon_board + hero_buff_board
                 + spell_face + battlecry_face + hp_board
@@ -2168,8 +2192,15 @@ class LethalChecker:
         hand_charges: Optional[List] = None,
         hp_direct: int = 0,
         extra_spell_face: int = 0,
+        _return_all: bool = False,
     ) -> Tuple[int, int, int, int, int, int, int, int, int]:
         """返回 (总打脸, 随从打脸, 武器打脸, 法术直伤, 英雄技能, 法术英雄攻, 清嘲吸血, 亡语加甲, 战吼打脸)。"""
+        sim_args = (base_enemy_minions, fighters, seq, order)
+        sim_kwargs = dict(
+            spell_mult=spell_mult, defender_shield=defender_shield,
+            available_mana=available_mana, hand_charges=hand_charges,
+            hp_direct=hp_direct, extra_spell_face=extra_spell_face,
+        )
         enemy = _clone_combat_states(base_enemy_minions)
         fs = _clone_combat_states(fighters)
         hero_hp = self._my_hero_hp_for_spells()
@@ -2376,7 +2407,7 @@ class LethalChecker:
             self._add_playable_hand_charges(fs, charges, mana_left)
             taunts2 = self._living_taunt_states(enemy)
             # 战吼打脸在 merge 时进 battlecry_face_damage，先攻后法须与 spell_first 一样并入总伤
-            spell_face = int(spell_res.direct_face_damage or 0)
+            spell_face, hp_direct = self._split_inline_hero_power_face(spell_res, hp_direct)
             battlecry_face = int(spell_res.battlecry_face_damage or 0)
             spell_component = spell_face + battlecry_face
             spell_ls = int(spell_res.opponent_lifesteal_heal or 0)
@@ -2483,7 +2514,48 @@ class LethalChecker:
                     enemy_board=enemy,
                     battlecry_face=battlecry_face,
                 ))
+            if _return_all:
+                return outcomes
+            if rng is None:
+                return max(outcomes, key=lambda x: x[0])
+            # 随机试验：先按确定性结算选定打法，再取该打法的随机结果。
+            # 旧实现每种打法各掷一次随机再取最大，等于「看到骰子再决定」，
+            # 棘嗣幼龙溢出等斩杀概率被高估（2/3 算成 0.89）。
+            pick = self._deterministic_branch_pick(sim_args, sim_kwargs)
+            if pick is not None and 0 <= pick < len(outcomes):
+                return outcomes[pick]
             return max(outcomes, key=lambda x: x[0])
+
+    def _deterministic_branch_pick(self, sim_args: tuple, sim_kwargs: dict) -> Optional[int]:
+        """不掷骰时 _simulate_line_outcome 各打法中总伤最高者的下标（同一次 MC 内缓存）。"""
+        cache = getattr(self, "_branch_pick_cache", None)
+        if cache is None:
+            cache = self._branch_pick_cache = {}
+        plan = current_spell_target_plan()
+        key = (
+            tuple(id(a) for a in sim_args[:3]), sim_args[3],
+            tuple(sorted((k, repr(v)) for k, v in sim_kwargs.items() if k != "hand_charges")),
+            id(sim_kwargs.get("hand_charges")),
+            plan.key() if plan is not None else (),
+        )
+        if key in cache:
+            return cache[key]
+        det = self._simulate_line_outcome(*sim_args, rng=None, _return_all=True, **sim_kwargs)
+        pick = None
+        if isinstance(det, list) and det:
+            pick = max(range(len(det)), key=lambda i: det[i][0])
+        cache[key] = pick
+        return pick
+
+    @staticmethod
+    def _decide_then_roll(make_outcome, branches: List, rng: Optional[random.Random]):
+        """多种打法取最优：不掷骰时直接取最大；随机试验时先按确定性结果选打法再掷骰。"""
+        if rng is None or len(branches) <= 1:
+            outs = [make_outcome(b, rng) for b in branches]
+            return max(outs, key=lambda x: x[0])
+        det = [make_outcome(b, None) for b in branches]
+        pick = max(range(len(det)), key=lambda i: det[i][0])
+        return make_outcome(branches[pick], rng)
 
     def _simulate_line_face_total(
         self,
@@ -2561,6 +2633,8 @@ class LethalChecker:
             int(extra_spell_face or 0),
             self._mc_fighters_key(fighters),
             int(trials),
+            # 指定目标方案不同，随机结果分布也不同
+            (current_spell_target_plan() or SpellTargetPlan()).key(),
         )
 
     def _run_mc_line_stats(
@@ -2769,8 +2843,14 @@ class LethalChecker:
         cand_armor: int = 0,
         best_lifesteal: int = 0,
         best_armor: int = 0,
+        cand_prob: Optional[float] = None,
+        best_prob: Optional[float] = None,
     ) -> bool:
-        """同分或均已斩杀时优先更短、更省、确定性的序列。"""
+        """均可斩杀时先比斩杀概率，再优先更短、更省、确定性的序列。
+
+        cand_prob / best_prob：P(总打脸 ≥ 对手有效血)。随机线峰值都够斩时，旧实现直接按序列
+        长短取舍，会选 34% 的「只打幼龙」而不是 67% 的「凋零打 5/5 + 幼龙」。
+        """
         cand_penalty = max(0, cand_lifesteal) + max(0, cand_armor)
         best_penalty = max(0, best_lifesteal) + max(0, best_armor)
         # 吸血/亡语加甲已在 cand_total 模拟流程中体现，勿再加到有效血线
@@ -2781,6 +2861,12 @@ class LethalChecker:
         if best_lethal and not cand_lethal:
             return False
         if cand_lethal and best_lethal:
+            # MC 有抽样误差：差距超过 5 个百分点才算概率不同
+            if (
+                cand_prob is not None and best_prob is not None
+                and abs(cand_prob - best_prob) > 0.05
+            ):
+                return cand_prob > best_prob
             if len(seq) != len(best_seq):
                 return len(seq) < len(best_seq)
             from .spell_board import sequence_damages_friendly_minions
@@ -3254,6 +3340,87 @@ class LethalChecker:
         affordable.sort(key=priority, reverse=True)
         return affordable[:MAX_HAND_SPELLS_FOR_SEARCH]
 
+    # 指定目标方案：最多展开几张指向性牌 / 最多几种方案
+    _TARGET_PLAN_MAX_CARDS = 2
+    _TARGET_PLAN_MAX_PLANS = 12
+
+    def _target_plan_variants(
+        self,
+        seq: List,
+        enemy: List[dict],
+        fighters: List[dict],
+        *,
+        spell_mult: int,
+        defender_shield: bool,
+        available_mana: Optional[int],
+        hero_hp: Optional[int],
+    ) -> List[SpellTargetPlan]:
+        """为序列里会「选敌方随从目标」的牌生成指定目标方案（每个可选随从一种）。
+
+        先用一次确定性结算探测哪些牌真的走了选随从目标（plan.used），
+        不选目标的牌（打脸法术、无目标战吼等）不展开。
+        """
+        from .combat_sim import unit_is_dormant
+
+        targets = [
+            m.get("entity_id") for m in enemy
+            if m.get("entity_id") is not None
+            and int(m.get("health", 0) or 0) > 0
+            and m.get("kind") != "hero"
+            and not unit_is_dormant(m)
+            and not m.get("spell_immune")
+        ]
+        if not targets:
+            return []
+        local_id = self.game_state.local_player_id
+        cards: List[int] = []
+        for _defn, _cost, card in seq:
+            eid = getattr(card, "entity_id", None)
+            if eid is None or eid in cards:
+                continue
+            probe = SpellTargetPlan({eid: targets[0]})
+            try:
+                with spell_target_plan(probe):
+                    apply_spell_sequence_with_meta(
+                        _clone_combat_states(enemy), _clone_combat_states(fighters), seq,
+                        spell_mult=spell_mult, enemy_shield=defender_shield,
+                        gs=self.game_state, player_id=local_id,
+                        hero_hp=hero_hp, mana_budget=available_mana,
+                        next_turn_preview=self._hero_power_next_turn(),
+                    )
+            except Exception:
+                continue
+            if eid in probe.used:
+                cards.append(eid)
+            if len(cards) >= self._TARGET_PLAN_MAX_CARDS:
+                break
+        plans = [SpellTargetPlan({c: t}) for c in cards for t in targets]
+        if len(cards) == 2:
+            plans += [
+                SpellTargetPlan({cards[0]: t0, cards[1]: t1})
+                for t0 in targets for t1 in targets
+            ]
+        return plans[:self._TARGET_PLAN_MAX_PLANS]
+
+    @staticmethod
+    def _split_inline_hero_power_face(spell_res, hp_direct: int) -> Tuple[int, int]:
+        """并入法术序列的英雄技能伤害从法术分项挪回技能分项（总伤不变）。"""
+        inline_hp = int(getattr(spell_res, "hero_power_face_damage", 0) or 0)
+        spell_face = int(spell_res.direct_face_damage or 0) - inline_hp
+        return spell_face, int(hp_direct or 0) + inline_hp
+
+    @staticmethod
+    def _upper_prune_floor(best_total: int, effective_hp: int) -> int:
+        """上界剪枝门槛：上界低于它的线不可能更优。
+
+        未斩杀时按「伤害更高」比较，门槛 = 当前最优总伤。
+        已斩杀时还要比较「更短/更省/确定性」，任何上界够斩杀的线都可能更优，
+        门槛降为对手有效血（否则 15 伤随机线会剪掉 6 伤确定斩杀线）。
+        """
+        if effective_hp > 0 and best_total >= effective_hp:
+            return min(best_total, effective_hp)
+        return best_total
+
     def _estimate_combo_line_upper(
         self,
         seq: List,
@@ -3275,6 +3442,9 @@ class LethalChecker:
 
         board = self._estimate_fighters_face_upper(fighters)
         et = self._board_end_turn_face(player_id, defender_shield)
+        # 「随机攻击随从、溢出打脸」类回合结束（棘嗣幼龙）：本回合从手牌打出的不在 et 里；
+        # 场上的在 et 里按当前随从血量估，法术削血后会更高。两者都按攻击力补足上界。
+        et += self._end_turn_overflow_upper(seq, fighters)
         spell = int(extra_spell_face or 0) + int(hp_direct or 0)
         utility_slack = 0
         for defn, _cost, card in seq:
@@ -3283,11 +3453,124 @@ class LethalChecker:
             )
             dmg_i = max(0, int(dmg))
             if dmg_i <= 0:
-                # 饮血术刷新技能、解场等：trim 看不出后续爆发，给一轮技能/场面余量
-                utility_slack += 20
+                # 功能牌（加攻/召唤/偷随从/刷新技能…）：按实际模拟出的打脸潜力增量给余量。
+                # 旧实现每张固定 +20，两三张功能牌就让上界接近无穷，剪枝失效。
+                utility_slack += self._utility_card_slack(
+                    defn, card, fighters, player_id=player_id, spell_mult=spell_mult,
+                )
             else:
                 spell += dmg_i * max(1, int(spell_mult))
         return board + et + spell + utility_slack
+
+    _OVERFLOW_END_TURN_KINDS = ("attack_random_minion_overflow", "attack_lowest_enemy")
+
+    def _end_turn_overflow_upper(self, seq: List, fighters: List[dict]) -> int:
+        """溢出打脸型回合结束效果的打脸上限：每个来源最多等于其攻击力。"""
+        from .end_turn_board import _resolve_end_turn_def
+
+        def is_overflow(card_id: str) -> bool:
+            et_def = _resolve_end_turn_def(card_id or "")
+            kind = getattr(getattr(et_def, "kind", None), "value", None)
+            return kind in self._OVERFLOW_END_TURN_KINDS
+
+        total = 0
+        for _defn, _cost, card in seq:
+            cid = getattr(card, "card_id", None) or ""
+            if cid and getattr(card, "is_minion", False) and is_overflow(cid):
+                total += max(0, int(hand_minion_attack(card) or 0))
+        for f in fighters:
+            if int(f.get("health", 0) or 0) > 0 and is_overflow(str(f.get("card_id") or "")):
+                total += max(0, int(f.get("atk", 0) or 0))
+        return total
+
+    # 无法可靠估算时的保守余量（与旧实现一致）
+    _UTILITY_SLACK_FALLBACK = 20
+
+    def _utility_card_slack(
+        self,
+        defn,
+        card,
+        fighters: List[dict],
+        *,
+        player_id: int,
+        spell_mult: int,
+    ) -> int:
+        """功能牌对打脸上界的乐观增量。
+
+        分别对「空敌方场面」（测加攻/召唤冲锋/英雄加攻）和「真实敌方场面」（测偷随从等）
+        各模拟一次，取较大者；刷新英雄技能按技能增量另加。解场本身不加余量：
+        场面上界本就忽略嘲讽。随机效果、衍生手牌或模拟异常时退回保守值。
+        """
+        cache = getattr(self, "_utility_slack_cache", None)
+        key = (
+            id(defn), getattr(card, "entity_id", None), getattr(card, "card_id", None),
+            self._mc_fighters_key(fighters), int(spell_mult or 1),
+        )
+        if cache is not None and key in cache:
+            return cache[key]
+        slack = self._measure_card_face_gain(
+            defn, card, fighters, player_id=player_id, spell_mult=spell_mult,
+        )
+        if cache is not None:
+            cache[key] = slack
+        return slack
+
+    def _measure_card_face_gain(
+        self,
+        defn,
+        card,
+        fighters: List[dict],
+        *,
+        player_id: int,
+        spell_mult: int,
+        allow_refresh: bool = True,
+    ) -> int:
+        fallback = self._UTILITY_SLACK_FALLBACK
+        if getattr(defn, "uses_random", False):
+            return fallback
+        gs = self.game_state
+        before = self._estimate_fighters_face_upper(fighters)
+        best = 0
+        for enemy in ([], self._build_enemy_minion_states(player_id)):
+            fs = _clone_combat_states(fighters)
+            en = _clone_combat_states(enemy)
+            try:
+                res = defn.apply(
+                    en, fs, mult=max(1, int(spell_mult or 1)), enemy_shield=False,
+                    card=card, gs=gs, player_id=player_id,
+                    spell_power=total_spell_power(gs, player_id),
+                    rng=random.Random(0),
+                )
+            except Exception:
+                return fallback
+            if not isinstance(res, SpellApplyResult):
+                res = SpellApplyResult()
+            if res.add_hand_spell_id or res.add_hand_pending:
+                return fallback  # 衍生手牌后续伤害看不出来
+            gain = max(0, self._estimate_fighters_face_upper(fs) - before)
+            gain += max(0, int(res.direct_face_damage or 0))
+            gain += max(0, int(res.battlecry_face_damage or 0))
+            refresh = int(res.refresh_hero_powers or 0)
+            if refresh > 0:
+                if not allow_refresh:
+                    return fallback
+                gain += refresh * self._hero_power_face_gain(fighters, player_id)
+            best = max(best, gain)
+        return best
+
+    def _hero_power_face_gain(self, fighters: List[dict], player_id: int) -> int:
+        """再点一次英雄技能的打脸增量上限（饮血术等刷新用）。"""
+        row = usable_hero_power(
+            self.game_state, player_id, 10**6,
+            next_turn=self._hero_power_next_turn(),
+        )
+        if row is None:
+            return 0
+        hp_ent, hp_defn, _cost = row
+        return self._measure_card_face_gain(
+            hp_defn, hp_ent, fighters, player_id=player_id, spell_mult=1,
+            allow_refresh=False,
+        )
 
     @staticmethod
     def _estimate_fighters_face_upper(fighters: List[dict]) -> int:
@@ -3475,7 +3758,9 @@ class LethalChecker:
     def overlay_combo_display_lines(self) -> List[str]:
         """斩杀步骤面板文案（法术/战吼/技能/场面攻击；含快速斩杀回退）。"""
         from .overlay_combo_format import build_combo_lines_for_display
-        return build_combo_lines_for_display(self)
+        # 与最优线相同的指定目标（如「凋零打击 → 5/5」），步骤才与推荐一致
+        with spell_target_plan(getattr(self, "_overlay_best_target_plan", None)):
+            return build_combo_lines_for_display(self)
 
     def _apply_overlay_stats_from_best_line(
         self,
@@ -3672,6 +3957,8 @@ class LethalChecker:
         best_deathrattle_armor = 0
         best_note = ""
         best_seq: List = []
+        best_plan: Optional[SpellTargetPlan] = None
+        best_prob: Optional[float] = None
         best_order = "spell_first"
         best_hp_name: Optional[str] = None
         best_mana_spent = 0
@@ -3687,6 +3974,7 @@ class LethalChecker:
         display_note = ""
         display_score = -1.0
         display_seq: List = []
+        display_plan: Optional[SpellTargetPlan] = None
         display_order = "spell_first"
         display_hp_name: Optional[str] = None
         display_mana_spent = 0
@@ -3728,15 +4016,18 @@ class LethalChecker:
                 and self._line_needs_random(seq, fighters)
             ):
                 continue
-            # Combo 层乐观上界剪枝：不可能超过当前最优则跳过
-            if best_total > 0:
+            # Combo 层乐观上界剪枝：不可能超过当前最优则跳过。
+            # 该上界不含英雄技能，有可用技能时留给下面逐线（含技能伤害）的剪枝。
+            has_hp_mode = any(u for u, _ in hp_modes)
+            prune_floor = self._upper_prune_floor(best_total, effective_hp)
+            if prune_floor > 0 and not has_hp_mode:
                 upper0 = self._estimate_combo_line_upper(
                     seq, fighters,
                     player_id=player_id, spell_mult=spell_mult,
                     defender_shield=defender_shield,
                     extra_spell_face=direct_face,
                 )
-                if upper0 < best_total:
+                if upper0 < prune_floor:
                     continue
 
             full_seq = seq + direct_prefix
@@ -3775,9 +4066,9 @@ class LethalChecker:
                         inline_hp_step = (hp_defn, hp_cost, _hp_ent)
                         line_fighters = _clone_combat_states(fighters)
                         line_enemy = _clone_combat_states(base_enemy_minions)
+                        # 技能作为序列里的一步，会在序列结算时自己扣费；这里再扣会扣两次，
+                        # 「光速抢购(4)+火冲(2)」在 6 费时被当成买不起火冲。
                         line_mana = mana_for_spells
-                        if mana_for_spells is not None:
-                            line_mana = max(0, mana_for_spells - hp_cost)
                         hp_res = SpellApplyResult()
                 if use_hp and hp_name and inline_hp_step is None:
                     if self.is_opponent_turn():
@@ -3805,14 +4096,15 @@ class LethalChecker:
                 )
                 line_seq = list(seq) + ([inline_hp_step] if inline_hp_step else [])
                 line_full_seq = line_seq + direct_prefix
-                if best_total > 0:
+                prune_floor = self._upper_prune_floor(best_total, effective_hp)
+                if prune_floor > 0:
                     line_upper = self._estimate_combo_line_upper(
                         line_seq, line_fighters,
                         player_id=player_id, spell_mult=spell_mult,
                         defender_shield=line_shield,
                         hp_direct=hp_direct, extra_spell_face=line_direct,
                     )
-                    if line_upper < best_total:
+                    if line_upper < prune_floor:
                         continue
 
                 def sim_attack_first(
@@ -3944,10 +4236,20 @@ class LethalChecker:
                         spell_sequence_transposition_key(
                             enemy, fs, spell_res, hero_hp=hp_end, mana_left=mana_end,
                         ),
+                        # 随机线：默认结算下「凋零打击」等可能是空操作，终态与不打它相同，
+                        # 但指定非嘲讽目标后结果不同——按用到的手牌区分，别被当成重复剪掉
+                        (
+                            tuple(sorted(
+                                getattr(c, "entity_id", None) or 0 for _d, _c, c in line_seq
+                            ))
+                            if self._line_needs_random(line_seq, line_fighters) else ()
+                        ),
                     )
                     if fp in seen_fp:
                         continue
-                    seen_fp.add(fp)
+                    # 含「买不起而空过」的牌：结果可能被法力校验丢弃，不能用它的指纹挡掉合法子序列
+                    if not spell_sequence_has_unaffordable(line_seq, line_mana):
+                        seen_fp.add(fp)
                     sf = self._spell_first_face_from_state(
                         enemy, fs, spell_res, mana_end, charges, after_shield,
                         line_hp_direct,
@@ -3969,10 +4271,46 @@ class LethalChecker:
                         )
                         candidates.append(("attack_interleaved", fi))
 
+                # 有「随机打敌方随从」收益时：指向性法术也试非嘲讽目标（每个目标一条候选线）
+                target_variants: List[Tuple[str, Any, SpellTargetPlan]] = []
+                if self._line_needs_random(line_seq, line_fighters):
+                    for plan in self._target_plan_variants(
+                        line_seq, line_base_enemy, line_fighters,
+                        spell_mult=spell_mult, defender_shield=line_shield,
+                        available_mana=line_mana, hero_hp=hero_hp,
+                    ):
+                        if self._lethal_budget_expired():
+                            break
+                        with spell_target_plan(plan):
+                            # 与基础线一致：先攻后法只有确定性总伤更高时才取代先法后攻，
+                            # 每个方案只对一种顺序跑 MC
+                            v_best = None
+                            for v_order in ("spell_first", "attack_first"):
+                                if v_order != "spell_first" and v_order not in search_orders:
+                                    continue
+                                v_out = self._simulate_line_outcome(
+                                    line_base_enemy, line_fighters, line_seq, v_order,
+                                    spell_mult=spell_mult, defender_shield=line_shield,
+                                    rng=None, available_mana=line_mana,
+                                    hand_charges=charges, hp_direct=hp_direct,
+                                    extra_spell_face=line_direct,
+                                )
+                                if v_best is None or v_out[0] > v_best[1][0]:
+                                    v_best = (v_order, v_out)
+                            if v_best is not None:
+                                target_variants.append((v_best[0], v_best[1], plan))
+                # 一旦比较目标方案，同一条线的所有候选都按 MC 分布打分，才可比
+                compare_by_mc = bool(target_variants)
+
                 note_hp_name = None if inline_hp_step else (hp_name if use_hp else None)
-                for order, outcome in candidates:
+                for cand in list(candidates) + target_variants:
+                    order, outcome = cand[0], cand[1]
+                    cand_plan = cand[2] if len(cand) > 2 else None
                     line_random = (
-                        self._sequence_sim_needs_mc(line_seq, line_fighters)
+                        (
+                            self._sequence_sim_needs_mc(line_seq, line_fighters)
+                            or compare_by_mc
+                        )
                         and order != "spell_mid_attack"
                     )
                     (
@@ -3982,19 +4320,26 @@ class LethalChecker:
                     ) = self._unpack_face_outcome(outcome)
                     if total <= 0 and opp_taunts and not line_random:
                         continue
+                    cand_prob: Optional[float] = None
                     if line_random:
-                        score = self._mc_mean_line_face_total(
-                            line_base_enemy, line_fighters, line_seq, order,
-                            spell_mult=spell_mult, defender_shield=line_shield,
-                            available_mana=line_mana, hand_charges=charges,
-                            trials=self._mc_trials_for_budget(OVERLAY_MC_TRIALS),
-                            hp_direct=hp_direct,
-                            extra_spell_face=line_direct,
-                        )
+                        with spell_target_plan(cand_plan):
+                            mc_stats = self._run_mc_line_stats(
+                                line_base_enemy, line_fighters, line_seq, order,
+                                spell_mult=spell_mult, defender_shield=line_shield,
+                                available_mana=line_mana, hand_charges=charges,
+                                trials=self._mc_trials_for_budget(OVERLAY_MC_TRIALS),
+                                hp_direct=hp_direct,
+                                extra_spell_face=line_direct,
+                            )
+                        score = mc_stats.mean
+                        if mc_stats.trials > 0:
+                            cand_prob = mc_stats.lethal_hits / mc_stats.trials
                     else:
                         score = float(
                             total - max(0, line_ls) - max(0, line_armor),
                         )
+                        if effective_hp > 0:
+                            cand_prob = 1.0 if total >= effective_hp else 0.0
 
                     cand_mana = self._estimate_line_mana_spent(
                         player_id, available_mana,
@@ -4021,8 +4366,12 @@ class LethalChecker:
                         cand_armor=line_armor,
                         best_lifesteal=best_lifesteal_heal,
                         best_armor=best_deathrattle_armor,
+                        cand_prob=cand_prob,
+                        best_prob=best_prob,
                     ):
                         best_score = score
+                        best_prob = cand_prob
+                        best_plan = cand_plan
                         best_total = total
                         best_board = minion_face
                         best_weapon_board = weapon_face
@@ -4060,6 +4409,7 @@ class LethalChecker:
                             display_hero_power_face = hero_power_face
                             display_hero_buff_face = hero_buff_face
                             display_seq = line_full_seq
+                            display_plan = cand_plan
                             display_order = order
                             display_hp_name = hp_name
                             display_mana_spent = cand_mana
@@ -4089,6 +4439,7 @@ class LethalChecker:
                         display_hero_power_face = hero_power_face
                         display_hero_buff_face = hero_buff_face
                         display_seq = line_full_seq
+                        display_plan = cand_plan
                         display_order = order
                         display_hp_name = hp_name
                         display_mana_spent = cand_mana
@@ -4127,6 +4478,8 @@ class LethalChecker:
             display_total > 0
             and display_hero_power_face > 0
             and display_hp_name
+            # 技能已并入序列时序列计费已含技能费，不能再加一次
+            and not self._seq_has_inline_hero_power(display_seq)
         ):
             spell_mana = self._estimate_line_mana_spent(
                 player_id, available_mana,
@@ -4153,13 +4506,16 @@ class LethalChecker:
             self._overlay_direct_face = direct_face
             self._overlay_direct_prefix = direct_prefix
             self._overlay_direct_mana = direct_mana
-            # 已有确定性斩杀：展示/步骤跟最优斩杀线，勿用夕阳等更高随机伤盖掉
-            best_clean_lethal = (
-                effective_hp > 0
-                and best_total >= effective_hp
-                and not self._line_needs_random(best_seq, fighters)
+            # 最优线或峰值线含随机时，展示最优线：它是按「能斩比斩杀概率、斩不了比平均伤害」
+            # 选出的（如「凋零打击 → 5/5 + 幼龙」），不能被峰值更高、但概率/均值更低的随机线
+            # （21 伤 50%）或夕阳漫射盖掉。两条都确定时仍展示最大值
+            # （炽热火炭+愤怒之锤+绝望哀歌 15 不应因哀歌+锤 13 已斩而显示 13）。
+            # 只看「出牌序列本身」的随机（随机法术、打出棘嗣幼龙等）；场上已有的随机来源
+            # （食人魔帮歹徒误击等）两条线一样，不影响取舍，仍应展示最大值。
+            use_display = display_total > 0 and not (
+                self._sequence_sim_needs_mc(display_seq, [])
+                or self._sequence_sim_needs_mc(best_seq, [])
             )
-            use_display = display_total > 0 and not best_clean_lethal
             show_total = display_total if use_display else best_total
             show_board = display_board if use_display else best_board
             show_weapon = display_weapon_board if use_display else best_weapon_board
@@ -4172,31 +4528,35 @@ class LethalChecker:
             show_hp_name = display_hp_name if use_display else best_hp_name
             show_mana_spent = display_mana_spent if use_display else best_mana_spent
             show_note = display_note if use_display else best_note
-            overlay_face = self._apply_overlay_stats_from_best_line(
-                pure_immediate=pure_immediate,
-                pure_et=pure_et,
-                best_board=show_board,
-                best_weapon_board=show_weapon,
-                best_spell_face=show_spell,
-                best_battlecry_face=show_battlecry,
-                best_total=show_total,
-                best_hero_power_face=show_hp,
-                best_hero_buff_face=show_buff,
-                best_seq=show_seq,
-                best_order=show_order,
-                base_enemy_minions=base_enemy_minions,
-                fighters=fighters,
-                spell_mult=spell_mult,
-                defender_shield=defender_shield,
-                effective_hp=effective_hp,
-                available_mana=available_mana,
-                charges=charges,
-                board_view=board_view,
-                player_id=player_id,
-                opp_taunts=opp_taunts,
-                ignore_budget=timed_out,
-                hero_power_name=show_hp_name,
-            )
+            show_plan = display_plan if use_display else best_plan
+            # 重放 MC / 展示步骤须用同一套指定目标，否则分布与推荐对不上
+            self._overlay_best_target_plan = show_plan
+            with spell_target_plan(show_plan):
+                overlay_face = self._apply_overlay_stats_from_best_line(
+                    pure_immediate=pure_immediate,
+                    pure_et=pure_et,
+                    best_board=show_board,
+                    best_weapon_board=show_weapon,
+                    best_spell_face=show_spell,
+                    best_battlecry_face=show_battlecry,
+                    best_total=show_total,
+                    best_hero_power_face=show_hp,
+                    best_hero_buff_face=show_buff,
+                    best_seq=show_seq,
+                    best_order=show_order,
+                    base_enemy_minions=base_enemy_minions,
+                    fighters=fighters,
+                    spell_mult=spell_mult,
+                    defender_shield=defender_shield,
+                    effective_hp=effective_hp,
+                    available_mana=available_mana,
+                    charges=charges,
+                    board_view=board_view,
+                    player_id=player_id,
+                    opp_taunts=opp_taunts,
+                    ignore_budget=timed_out,
+                    hero_power_name=show_hp_name,
+                )
             self._overlay_best_seq = show_seq
             self._overlay_best_order = show_order
             self._overlay_best_hp_name = show_hp_name
@@ -4314,10 +4674,12 @@ class LethalChecker:
         if not any(f["attacks_left"] > 0 and f["health"] > 0 for f in fighters):
             return 0, extra_lifesteal_heal, False
 
-        total_face, lifesteal_heal, best_fs, best_board = self._find_best_taunt_clear_state(
+        total_face, lifesteal_heal, best_fs, best_board, parts = self._find_best_taunt_clear_full(
             fighters, taunts, defender_shield,
             enemy_board=enemy_board, rng=rng,
         )
+        # 供调用方按来源拆分场攻分项（随从/武器/英雄加攻/技能/偷来的随从）
+        self._last_taunt_clear_parts = parts if total_face is not None else None
         if total_face is None:
             return 0, extra_lifesteal_heal, False
         if best_fs is not None:
@@ -4612,6 +4974,7 @@ class LethalChecker:
             fs = _clone_combat_states(fighters)
             taunts = self._living_taunt_states(enemy)
             pre_board_face = 0
+            pre_parts = (0, 0, 0, 0)  # (随从, 武器, 英雄加攻, 英雄技能) 法术前已打出的脸
             opp_hp_for_spell = None
 
             if pre_attack_eids and taunts:
@@ -4641,6 +5004,7 @@ class LethalChecker:
                         fs, [], defender_shield, allowed_eids=pre_attack_eids,
                         consume_allowed_attacks=not faceless_only and not has_pre_play,
                     )
+                pre_parts = self._split_fighter_face(fs, defender_shield)
                 pre_board_face, _, fs, _ = self._run_attack_phase(
                     fs, [], defender_shield,
                 )
@@ -4710,17 +5074,24 @@ class LethalChecker:
                             spell_face + hp_direct, 0, 0, spell_face, hp_direct, 0,
                         )
                 else:
-                    spell_face = self._spell_face_including_stolen(
-                        fs, spell_face, defender_shield,
-                    )
-                    minion_board = board_face
-                    weapon_board = 0
-                    hero_buff_board = 0
+                    parts = getattr(self, "_last_taunt_clear_parts", None)
+                    if parts is not None and sum(parts) == board_face:
+                        # 按清嘲搜索记下的来源拆分（偷来的随从计入法术分项）
+                        minion_board, weapon_board, hero_buff_board, hp_part, stolen_part = parts
+                        spell_face = spell_face + stolen_part
+                        hp_face = hp_direct + hp_part
+                    else:
+                        spell_face = self._spell_face_including_stolen(
+                            fs, spell_face, defender_shield,
+                        )
+                        minion_board = board_face
+                        weapon_board = 0
+                        hero_buff_board = 0
+                        hp_face = hp_direct
                     total = (
                         minion_board + weapon_board + hero_buff_board
-                        + spell_face + hp_direct
+                        + spell_face + hp_face
                     )
-                    hp_face = hp_direct
             else:
                 total, minion_board, weapon_board, spell_face, hp_face, hero_buff_board = (
                     self._face_parts_from_fighters(
@@ -4729,8 +5100,18 @@ class LethalChecker:
                 )
 
             if pre_board_face > 0:
+                # 法术前的打脸按来源计入分项（旧实现整笔记入英雄加攻，随从分项显示 0）
                 total += pre_board_face
-                hero_buff_board += pre_board_face
+                pre_minion, pre_weapon, pre_hero_buff, pre_hp = pre_parts
+                if pre_minion + pre_weapon + pre_hero_buff + pre_hp != pre_board_face:
+                    # 拆分与实际攻击结算不一致（攻击触发等）：差额记入随从
+                    pre_minion = max(
+                        0, pre_board_face - pre_weapon - pre_hero_buff - pre_hp,
+                    )
+                minion_board += pre_minion
+                weapon_board += pre_weapon
+                hero_buff_board += pre_hero_buff
+                hp_face += pre_hp
 
             total, minion_board, weapon_board, spell_face, hp_face, hero_buff_board = (
                 self._apply_end_turn_face(
@@ -5609,6 +5990,13 @@ class LethalChecker:
     def _taunt_is_dead(taunt: dict) -> bool:
         return taunt.get("health", 0) <= 0
 
+    # 单个嘲讽保留的候选结果数（按嘲讽数量递减，控制递归规模）
+    _TAUNT_OUTCOMES_BY_COUNT = {1: 8, 2: 8, 3: 4}
+    _TAUNT_OUTCOMES_MANY = 2
+    # 单个嘲讽最多几名攻击者参与组合枚举 / 最多模拟多少种组合
+    _TAUNT_COMBO_MAX_ATTACKERS = 4
+    _TAUNT_COMBO_MAX_SIMS = 160
+
     def _kill_taunt_outcomes(
         self,
         fighters: List[dict],
@@ -5618,10 +6006,148 @@ class LethalChecker:
         enemy_board: Optional[List[dict]] = None,
         rng: Optional[random.Random] = None,
     ) -> List[Tuple[List[dict], List[dict], int]]:
-        """清掉单个嘲讽后的 (攻击者, 敌方场面, 吸血回血)。场面含亡语召唤。
+        """清掉单个嘲讽的候选结果 [(攻击者, 敌方场面, 吸血回血)]。
 
-        旧实现对每次挥击做全排列 DFS，亡者大军等召出多个突袭后会指数爆炸卡死。
-        改为贪心：优先消耗不能打脸的突袭，再低攻，保留高攻打脸。
+        旧实现只返回一种贪心结果：排序规则一调（如 5af9f3e 让不可打脸者优先）就会
+        顾此失彼（折纸仙鹤、红牌两嘲等漏斩）。现在枚举「能打死它的攻击者组合」，
+        按剩余打脸潜力保留前若干种，且始终保留贪心结果，所以结果只会更好不会更差。
+        """
+        greedy = self._kill_taunt_greedy(
+            fighters, taunt, other_taunts, enemy_board=enemy_board, rng=rng,
+        )
+        # 随机（MC）或奥格误导等不确定攻击：只用贪心，保证可复现
+        if rng is not None or any(f.get("ogre_misdirect") for f in fighters):
+            return greedy
+        n_taunts = 1 + len(other_taunts)
+        keep = self._TAUNT_OUTCOMES_BY_COUNT.get(n_taunts, self._TAUNT_OUTCOMES_MANY)
+        extra = self._kill_taunt_combos(
+            fighters, taunt, other_taunts, enemy_board=enemy_board,
+        )
+        outcomes: List[Tuple[List[dict], List[dict], int]] = []
+        seen: set = set()
+        for out in greedy + extra:
+            key = self._combat_state_key(out[0], out[1])
+            if key in seen:
+                continue
+            seen.add(key)
+            outcomes.append(out)
+        if len(outcomes) <= keep:
+            return outcomes
+        head = outcomes[:len(greedy)]
+        rest = sorted(
+            outcomes[len(greedy):],
+            key=lambda o: (-self._remaining_face_potential(o[0]), o[2]),
+        )
+        return head + rest[:max(0, keep - len(head))]
+
+    @staticmethod
+    def _remaining_face_potential(fighters: List[dict]) -> int:
+        """清嘲后还能打脸的攻击力总和（候选结果排序用）。"""
+        return sum(
+            int(f.get("atk", 0) or 0) * max(0, int(f.get("attacks_left", 0) or 0))
+            for f in fighters
+            if int(f.get("health", 0) or 0) > 0 and f.get("can_face", True)
+        )
+
+    @staticmethod
+    def _combat_state_key(fighters: List[dict], board: List[dict]) -> tuple:
+        """攻击者 + 敌方场面的可哈希指纹（去重与缓存用）。"""
+        def one(u: dict) -> tuple:
+            return tuple(sorted((k, repr(v)) for k, v in u.items()))
+        return (
+            tuple(sorted(one(f) for f in fighters)),
+            tuple(sorted(one(b) for b in board)),
+        )
+
+    def _kill_taunt_combos(
+        self,
+        fighters: List[dict],
+        taunt: dict,
+        other_taunts: List[dict],
+        *,
+        enemy_board: Optional[List[dict]] = None,
+    ) -> List[Tuple[List[dict], List[dict], int]]:
+        """枚举恰好打死该嘲讽的攻击者组合（组合而非排列；同属性攻击者只试一个）。"""
+        from .deathrattle import remove_dead_taunts
+
+        all_taunts = [taunt] + list(other_taunts)
+        base_board = enemy_board if enemy_board is not None else all_taunts
+        t_eid = taunt.get("entity_id")
+        # 每次挥击一个槽位（风怒 = 两个槽位）
+        slots: List[int] = []
+        for i, f in enumerate(fighters):
+            if f.get("health", 0) > 0:
+                slots.extend([i] * max(0, int(f.get("attacks_left", 0) or 0)))
+        if not slots:
+            return []
+
+        def fighter_sig(i: int) -> tuple:
+            f = fighters[i]
+            return tuple(sorted(
+                (k, repr(v)) for k, v in f.items() if k not in ("entity_id", "zone_pos")
+            ))
+
+        sigs = [fighter_sig(i) for i in range(len(fighters))]
+        results: List[Tuple[List[dict], List[dict], int]] = []
+        tried: set = set()
+        sims = 0
+        max_k = min(self._TAUNT_COMBO_MAX_ATTACKERS, len(slots))
+        for k in range(1, max_k + 1):
+            for combo in combinations(range(len(slots)), k):
+                if self._lethal_budget_expired() or sims >= self._TAUNT_COMBO_MAX_SIMS:
+                    return results
+                picked = [slots[j] for j in combo]
+                # 对称：同属性攻击者的不同组合视为同一种
+                sym = tuple(sorted(
+                    (sigs[i], picked.count(i)) for i in set(picked)
+                ))
+                if sym in tried:
+                    continue
+                tried.add(sym)
+                sims += 1
+                board = _clone_combat_states(base_board)
+                fs = _clone_combat_states(fighters)
+                target = next(
+                    (m for m in board
+                     if m.get("entity_id") == t_eid and m.get("health", 0) > 0),
+                    None,
+                )
+                if target is None:
+                    return results
+                # 攻击力升序出手：有圣盾时用最低攻破盾，最后一击落在高攻上
+                order = sorted(picked, key=lambda i: (int(fs[i].get("atk", 0) or 0), i))
+                heal = 0
+                dead_early = False
+                for i in order:
+                    if self._taunt_is_dead(target):
+                        dead_early = True
+                        break
+                    if fs[i].get("attacks_left", 0) <= 0 or fs[i].get("health", 0) <= 0:
+                        break
+                    heal += self._apply_single_attack(
+                        fs[i], target, enemy_board=board, fighters=fs, rng=None,
+                    )
+                    remove_dead_taunts(board)
+                # 只要「恰好」打死：提前死了说明有更小的组合；没打死则不是解
+                if dead_early or not self._taunt_is_dead(target):
+                    continue
+                remove_dead_taunts(board)
+                results.append((fs, board, heal))
+        return results
+
+    def _kill_taunt_greedy(
+        self,
+        fighters: List[dict],
+        taunt: dict,
+        other_taunts: List[dict],
+        *,
+        enemy_board: Optional[List[dict]] = None,
+        rng: Optional[random.Random] = None,
+    ) -> List[Tuple[List[dict], List[dict], int]]:
+        """贪心清掉单个嘲讽：优先消耗不能打脸的突袭，再低攻，保留高攻打脸。
+
+        旧实现对每次挥击做全排列 DFS，亡者大军等召出多个突袭后会指数爆炸卡死，
+        所以组合枚举（_kill_taunt_combos）有攻击者数与模拟次数上限。
         """
         from .deathrattle import remove_dead_taunts
         from .rush_combat import ogre_pick_target
@@ -5777,24 +6303,83 @@ class LethalChecker:
         enemy_board: Optional[List[dict]] = None,
         rng: Optional[random.Random] = None,
     ) -> Tuple[Optional[int], int, Optional[List[dict]], List[dict]]:
+        face, heal, fs, board, _parts = self._find_best_taunt_clear_full(
+            fighters, taunts, defender_shield, enemy_board=enemy_board, rng=rng,
+        )
+        return face, heal, fs, board
+
+    def _find_best_taunt_clear_full(
+        self,
+        fighters: List[dict],
+        taunts: List[dict],
+        defender_shield: bool = False,
+        *,
+        enemy_board: Optional[List[dict]] = None,
+        rng: Optional[random.Random] = None,
+    ) -> Tuple[Optional[int], int, Optional[List[dict]], List[dict], Tuple[int, ...]]:
+        """清嘲最优解；第 5 项为清嘲后打脸的来源拆分 (随从, 武器, 英雄加攻, 技能, 偷来的随从)。"""
         taunts = [self._normalize_taunt_combat_state(t) for t in taunts]
         board = _clone_combat_states(enemy_board if enemy_board is not None else taunts)
+        memo = getattr(self, "_taunt_clear_memo", None)
+        memo_key = None
+        if rng is None and memo is not None and taunts:
+            memo_key = (
+                self._combat_state_key(fighters, board),
+                self._combat_state_key([], taunts)[1],
+                bool(defender_shield),
+            )
+            hit = memo.get(memo_key)
+            if hit is not None:
+                face, heal, fs_hit, board_hit, parts = hit
+                return (
+                    face, heal,
+                    _clone_combat_states(fs_hit) if fs_hit is not None else None,
+                    _clone_combat_states(board_hit),
+                    parts,
+                )
+        result = self._find_best_taunt_clear_state_uncached(
+            fighters, taunts, defender_shield, board=board, rng=rng,
+        )
+        if memo_key is not None and not self._lethal_budget_expired():
+            face, heal, fs_res, board_res, parts = result
+            memo[memo_key] = (
+                face, heal,
+                _clone_combat_states(fs_res) if fs_res is not None else None,
+                _clone_combat_states(board_res),
+                parts,
+            )
+        return result
+
+    def _find_best_taunt_clear_state_uncached(
+        self,
+        fighters: List[dict],
+        taunts: List[dict],
+        defender_shield: bool,
+        *,
+        board: List[dict],
+        rng: Optional[random.Random] = None,
+    ) -> Tuple[Optional[int], int, Optional[List[dict]], List[dict], Tuple[int, ...]]:
+        no_parts: Tuple[int, ...] = (0, 0, 0, 0, 0)
         if not taunts:
             fs = _clone_combat_states(fighters)
             face = self._fighters_face_damage(fs, defender_shield)
+            minion_f, weapon_f, hero_buff_f, hp_f = self._split_fighter_face(fs, defender_shield)
+            stolen_f = self._stolen_minion_face(fs, defender_shield)
+            parts = (minion_f, weapon_f, hero_buff_f, hp_f, stolen_f)
             # 打脸模拟会叠影犬等攻击时 buff，但不会扣 attacks_left；
             # 必须耗尽，避免调用方再 _split_fighter_face 把同一批打脸算两遍。
             self._consume_attacks(fs)
-            return face, 0, fs, board
+            return face, 0, fs, board, parts
 
         if not any(f["attacks_left"] > 0 and f["health"] > 0 for f in fighters):
-            return None, 0, None, board
+            return None, 0, None, board, no_parts
 
         best_face: Optional[int] = None
         best_heal = 0
         best_armor = 0
         best_fighters: Optional[List[dict]] = None
         best_board: List[dict] = board
+        best_parts: Tuple[int, ...] = no_parts
 
         # 少量嘲讽时尝试不同「先打谁」，兼顾亡语顺序；过多则只按当前顺序
         order_indices = list(range(len(taunts)))
@@ -5812,9 +6397,11 @@ class LethalChecker:
                 if self._lethal_budget_expired():
                     break
                 remaining = self._living_taunt_states(board_after)
-                sub_face, sub_heal, sub_fighters, sub_board = self._find_best_taunt_clear_state(
-                    fs_after, remaining, defender_shield,
-                    enemy_board=board_after, rng=rng,
+                sub_face, sub_heal, sub_fighters, sub_board, sub_parts = (
+                    self._find_best_taunt_clear_full(
+                        fs_after, remaining, defender_shield,
+                        enemy_board=board_after, rng=rng,
+                    )
                 )
                 if sub_face is None:
                     continue
@@ -5831,10 +6418,11 @@ class LethalChecker:
                     best_armor = sub_armor
                     best_fighters = sub_fighters
                     best_board = sub_board
+                    best_parts = sub_parts
 
         if best_face is None:
-            return None, 0, None, board
-        return best_face, best_heal, best_fighters, best_board
+            return None, 0, None, board, no_parts
+        return best_face, best_heal, best_fighters, best_board, best_parts
 
     def get_opponent_health(self) -> Tuple[int, int, int]:
         """

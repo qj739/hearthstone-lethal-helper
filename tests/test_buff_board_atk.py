@@ -143,7 +143,8 @@ def test_chogall_arm_synced_tags_no_double_enchant():
 
     _ench(20, 10, 2, "CATA_726te")
     _ench(21, 10, 1, "EDR_810e")
-    assert attached_enchantment_attack_bonus(gs, m) == 3
+    # EDR_810e 自 45a9fa6 起不再算攻击附魔，只计 CATA_726te 的 +2
+    assert attached_enchantment_attack_bonus(gs, m) == 2
     assert _std_attack(m, gs) == 3
 
 

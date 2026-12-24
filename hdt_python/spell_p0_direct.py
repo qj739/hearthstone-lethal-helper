@@ -226,6 +226,7 @@ def _apply_swipe(taunts, fighters, *, mult, enemy_shield, spell_power=0, **_kw) 
         SpellApplyResult,
         _apply_damage_to_unit,
         _can_spell_hit_enemy_face,
+        forced_spell_target,
         _iter_spell_minion_target_indices,
         _remove_dead_taunts,
         apply_divine_shield_to_hits,
@@ -239,6 +240,7 @@ def _apply_swipe(taunts, fighters, *, mult, enemy_shield, spell_power=0, **_kw) 
 
     best_res = SpellApplyResult()
     best_score = -1
+    best_state = None  # (taunts, fighters) of the chosen branch
 
     def splash_other_enemies(ts, fs, *, skip_hero: bool, skip_eid):
         extra = SpellApplyResult()
@@ -256,7 +258,7 @@ def _apply_swipe(taunts, fighters, *, mult, enemy_shield, spell_power=0, **_kw) 
             extra.direct_face_damage += face
         return extra
 
-    if _can_spell_hit_enemy_face(taunts):
+    if _can_spell_hit_enemy_face(taunts) and forced_spell_target(_kw.get("card")) is None:
         ts = deepcopy(taunts)
         fs = deepcopy(fighters)
         res = SpellApplyResult(
@@ -269,8 +271,9 @@ def _apply_swipe(taunts, fighters, *, mult, enemy_shield, spell_power=0, **_kw) 
         score = res.direct_face_damage + project_board_face_after_spell(ts, fs, enemy_shield)
         if score > best_score:
             best_score, best_res = score, res
+            best_state = (ts, fs)
 
-    for i in _iter_spell_minion_target_indices(taunts):
+    for i in _iter_spell_minion_target_indices(taunts, card=_kw.get("card")):
         ts = deepcopy(taunts)
         fs = deepcopy(fighters)
         target = ts[i]
@@ -290,7 +293,13 @@ def _apply_swipe(taunts, fighters, *, mult, enemy_shield, spell_power=0, **_kw) 
         score = res.direct_face_damage + project_board_face_after_spell(ts, fs, enemy_shield)
         if score > best_score:
             best_score, best_res = score, res
+            best_state = (ts, fs)
 
+    # 把选中分支的场面写回（旧实现只返回伤害，嘲讽在真实场面上仍满血，
+    # 「横扫解嘲讽 + 随从打脸」被算成只溅射 1 点）
+    if best_state is not None:
+        taunts[:] = best_state[0]
+        fighters[:] = best_state[1]
     return best_res
 
 

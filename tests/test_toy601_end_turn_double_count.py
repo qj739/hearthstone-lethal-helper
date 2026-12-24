@@ -6,6 +6,8 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _testutil import fill_deck  # noqa: E402
 
 from hdt_python.power_parser import GameState, PowerLogParser
 from hdt_python.lethal_checker import LethalChecker
@@ -20,6 +22,7 @@ def _hero(gs, eid, pid, mana=10, used=0):
     h.tags["RESOURCES"] = mana
     h.tags["RESOURCES_USED"] = used
     gs.hero_entity_ids[pid] = eid
+    fill_deck(gs, pid)
 
 
 def _set_local_turn(gs, local_pid=1):

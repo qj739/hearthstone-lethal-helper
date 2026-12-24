@@ -136,6 +136,7 @@ def _apply_dunk_tank(taunts, fighters, *, mult, enemy_shield, spell_power=0, car
         _apply_damage_to_unit,
         _apply_direct_face,
         _can_spell_hit_enemy_face,
+        forced_spell_target,
         _iter_spell_minion_target_indices,
         _remove_dead_taunts,
         corrupt_active,
@@ -149,6 +150,7 @@ def _apply_dunk_tank(taunts, fighters, *, mult, enemy_shield, spell_power=0, car
 
     best_res = SpellApplyResult()
     best_score = -1
+    best_state = None  # (taunts, fighters) of the chosen branch
 
     def finish(ts, fs, res: SpellApplyResult) -> Tuple[SpellApplyResult, int]:
         if aoe > 0:
@@ -158,15 +160,16 @@ def _apply_dunk_tank(taunts, fighters, *, mult, enemy_shield, spell_power=0, car
         score = res.direct_face_damage + project_board_face_after_spell(ts, fs, enemy_shield)
         return res, score
 
-    if _can_spell_hit_enemy_face(taunts):
+    if _can_spell_hit_enemy_face(taunts) and forced_spell_target(card) is None:
         ts = deepcopy(taunts)
         fs = deepcopy(fighters)
         res = _apply_direct_face(primary, enemy_shield)
         res, score = finish(ts, fs, res)
         if score > best_score:
             best_score, best_res = score, res
+            best_state = (ts, fs)
 
-    for i in _iter_spell_minion_target_indices(taunts):
+    for i in _iter_spell_minion_target_indices(taunts, card=card):
         ts = deepcopy(taunts)
         fs = deepcopy(fighters)
         target = ts[i]
@@ -180,7 +183,12 @@ def _apply_dunk_tank(taunts, fighters, *, mult, enemy_shield, spell_power=0, car
         res, score = finish(ts, fs, res)
         if score > best_score:
             best_score, best_res = score, res
+            best_state = (ts, fs)
 
+    # 把选中分支的场面写回（旧实现只返回伤害，主目标/腐蚀 AOE 未落到真实场面）
+    if best_state is not None:
+        taunts[:] = best_state[0]
+        fighters[:] = best_state[1]
     return best_res
 
 

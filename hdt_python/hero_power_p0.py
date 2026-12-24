@@ -65,17 +65,13 @@ def _apply_dh_claws(attack: int):
 
 
 def _apply_mage_fireblast(t, f: List[dict], *, mult: int, enemy_shield: bool = False, **_kw) -> SpellApplyResult:
-    """火焰冲击：1 点定向伤害（无嘲讽打脸；有嘲讽则打随从）。"""
-    from .spell_board import (
-        _apply_best_minion_damage,
-        _apply_direct_face,
-        _can_spell_hit_enemy_face,
-    )
+    """火焰冲击：1 点定向伤害，在「打脸」与「点嘲讽、放随从打脸」间取总伤最高者。
 
-    dmg = 1 * mult
-    if _can_spell_hit_enemy_face(t):
-        return _apply_direct_face(dmg, enemy_shield)
-    return _apply_best_minion_damage(t, f, dmg, enemy_shield=enemy_shield)
+    法术可穿嘲打脸（e39ad02）后，旧实现只要能打脸就打脸，漏掉「火冲解 1 血嘲讽 + 随从打脸」。
+    """
+    from .spell_board import _apply_optimal_single_target_damage
+
+    return _apply_optimal_single_target_damage(t, f, 1 * mult, enemy_shield=enemy_shield)
 
 
 def _apply_bouncing_pumpkin(t, f: List[dict], *, mult: int, enemy_shield: bool = False, **_kw) -> SpellApplyResult:

@@ -119,6 +119,9 @@ def _infer_target_label(
         return "全体"
     if len(changed) == 1:
         return _format_unit_label(changed[0])
+    # 先收集所有被打死的随从再决定标签：AOE 清光随从时若直接返回第一个死者，
+    # 会把「阳炎耀斑 → 全体敌人」显示成「→ 2/1」。
+    dead_units: List[dict] = []
     for key, prev in before.items():
         if key[0] != "minion":
             continue
@@ -133,14 +136,19 @@ def _infer_target_label(
                 still_alive = True
                 break
         if not still_alive:
-            dead = {
+            dead_units.append({
                 "kind": "minion",
                 "atk": prev_atk,
                 "health": prev_hp,
                 "shield": prev_sh,
                 "taunt": prev_taunt,
-            }
-            return _format_unit_label(dead)
+            })
+    if len(dead_units) > 1 and direct_face > 0:
+        return "全体敌人"
+    if len(dead_units) > 1:
+        return "全体"
+    if len(dead_units) == 1:
+        return _format_unit_label(dead_units[0])
     if direct_face > 0:
         if _minions_affected(before, after):
             return "全体敌人"

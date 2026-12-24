@@ -19,7 +19,8 @@ def test_wisdomball_zero_weapon_face():
     gs.in_game = True
     gs.active_player_id = 1
     gs.player_ids[1] = 1
-    _hero(gs, 1, 1, atk479=3)
+    hero = _hero(gs, 1, 1, atk479=3)  # 日志给英雄写了 479=3，但没有 ATK
+    hero.sync_attack_from_tags()  # 按真实解析流程只从 ATK 同步 → 0
     w = _weapon(gs, 40, 1, "TOY_373t", atk=0, dur=3)
     w.tags.pop("ATK", None)
     w.tags.pop("479", None)

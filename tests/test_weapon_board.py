@@ -5,6 +5,8 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _testutil import fill_deck  # noqa: E402
 
 from hdt_python.power_parser import GameState
 from hdt_python.lethal_checker import LethalChecker
@@ -30,6 +32,7 @@ def _hero(gs, eid, pid, *, atk479=None):
         h.tags["479"] = atk479
         h.atk = atk479
     gs.hero_entity_ids[pid] = eid
+    fill_deck(gs, pid)
     return h
 
 
@@ -108,6 +111,7 @@ def test_atiesh_weapon_in_overlay_with_moonwell():
     gs.active_player_id = 1
     gs.in_game = True
     _hero(gs, 1, 1, atk479=0)
+    fill_deck(gs, 2)  # 未建对手英雄，也要有牌库，否则疲劳 +1
     _minion(gs, 10, 1, 8, 3)
     _weapon(gs, 40, 1)
     _hand_spell(gs, 30, 1, "EDR_476", 6)
@@ -155,6 +159,7 @@ def test_equipped_and_hand_weapon_no_double_count():
     gs.active_player_id = 1
     gs.in_game = True
     _hero(gs, 1, 1, atk479=0)
+    fill_deck(gs, 2)  # 未建对手英雄，也要有牌库，否则疲劳 +1
     _weapon(gs, 40, 1, card_id="CS2_106", atk=3, dur=2)
     # 手牌 5/2 武器（竞技场常见注册）
     hand_w = gs.get_entity(50)

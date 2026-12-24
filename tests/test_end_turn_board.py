@@ -8,6 +8,8 @@ from functools import lru_cache
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _testutil import fill_deck  # noqa: E402
 
 from hdt_python.power_parser import GameState, PowerLogParser
 from hdt_python.lethal_checker import LethalChecker
@@ -36,6 +38,7 @@ def _hero(gs, eid, pid, mana=10, used=0):
     h.tags["RESOURCES"] = mana
     h.tags["RESOURCES_USED"] = used
     gs.hero_entity_ids[pid] = eid
+    fill_deck(gs, pid)
 
 
 def test_current_player_handoff_at_turn_start():
@@ -49,7 +52,11 @@ def test_current_player_handoff_at_turn_start():
 
     parser = PowerLogParser(os.devnull, gs)
     parser._handle_player_current_player("Opp#2222", "0")
-    assert gs.active_player_id == 1, f"expected local turn after opp CP=0, got {gs.active_player_id}"
+    # 自 440d56b 起：CP=0 不再猜测下一位玩家（额外回合是同一玩家 0→1，见 test_extra_turn_local），
+    # 等对方的 CP=1 到达再切换。真实日志里两行紧挨着出现。
+    assert gs.active_player_id == 2, f"CP=0 alone should not switch turns, got {gs.active_player_id}"
+    parser._handle_player_current_player("Me#1111", "1")
+    assert gs.active_player_id == 1, f"expected local turn after my CP=1, got {gs.active_player_id}"
 
     checker = LethalChecker(gs)
     assert checker.is_local_turn()
@@ -840,8 +847,9 @@ def test_runaway_blackwing_end_turn_never_faces():
     _set_local_turn(gs)
     gs.active_player_id = 2  # 对方回合 → 下回合预览不应把 10 算进场攻
     total = checker.overlay_board_face_damage()
-    # 刚打出不能攻，且 ET 不打脸 → 场攻 0
-    assert total == 0, (total, checker.overlay_spell_note(), checker.overlay_board_breakdown())
+    # 对方回合显示的是「我方下回合」预览：届时 10/10 已可攻击，打脸 10；
+    # 回合结束的 10 伤只打随从，不得再计入（否则为 20）。
+    assert total == 10, (total, checker.overlay_spell_note(), checker.overlay_board_breakdown())
     print("OK runaway blackwing ET never faces", face_empty, face_board, total)
 
 
@@ -964,8 +972,8 @@ def test_thornmantle_hand_two_fives_no_taunt_overlay():
     print("OK thornmantle hand two fives no taunt overlay", total, note, top)
 
 
-def test_thornmantle_plague_strike_rush_five_overlay():
-    """对方 5/5+2/2+3/3，2×5/5 + 7费幼龙 + 凋零打击：突袭换 5/5，50%→20 / 50%→19。"""
+def _thornmantle_wither_gs(opp_hp: int = 30) -> GameState:
+    """对方 5/5+2/2+3/3（无嘲讽），我方 2×5/5，手牌 7 费棘嗣幼龙 + 凋零打击。"""
     gs = GameState()
     gs.local_player_id = 1
     gs.opponent_player_id = 2
@@ -973,6 +981,7 @@ def test_thornmantle_plague_strike_rush_five_overlay():
     _set_local_turn(gs)
     _hero(gs, 1, 1, mana=10)
     _hero(gs, 2, 2)
+    gs.get_entity(2).damage = 30 - opp_hp
     _minion(gs, 10, 1, 5, 5, card_id="M55a")
     _minion(gs, 11, 1, 5, 5, card_id="M55b")
     _minion(gs, 20, 2, 5, 5, card_id="E55")
@@ -998,25 +1007,62 @@ def test_thornmantle_plague_strike_rush_five_overlay():
     sp.cost = 2
     sp.tags["ZONE"] = "HAND"
     sp.tags["COST"] = 2
+    return gs
 
-    lc = LethalChecker(gs)
+
+def _wither_line(lc: LethalChecker) -> str:
+    return " | ".join(lc.overlay_combo_display_lines())
+
+
+def test_thornmantle_plague_strike_rush_five_overlay():
+    """斩不了（30 血）时按平均伤害选线：凋零打 5/5 → 剩 2/2/3 血，幼龙溢出 10/10/9。
+
+    2×5/5 打脸 10 + 幼龙回合结束随机打一个随从：20（2/3）/ 19（1/3），均值 19.67，
+    高于「只打幼龙」17/19/20 与「凋零打 3/3、僵尸撞 5/5」19/20。
+    """
+    lc = LethalChecker(_thornmantle_wither_gs(30))
     total = lc.overlay_board_face_damage()
     note = lc.overlay_spell_note()
     mc_max, _prob, uses_random, top = lc.overlay_face_stats()
     seq = getattr(lc, "_overlay_best_seq", [])
-    assert total == 20, f"expected peak 20, got {total}"
     assert uses_random
-    assert mc_max == 20
+    assert total == 20 and mc_max == 20, (total, mc_max, top)
     assert len(seq) == 2, f"expected wither+hatchling, got {seq!r}"
     assert "凋零打击" in note and "棘嗣幼龙" in note, note
-    totals = {dmg for dmg, _ in top}
-    assert 20 in totals and 19 in totals, f"expected 20 and 19 in top, got {top}"
-    for dmg, p in top:
-        if dmg == 20:
-            assert 0.35 <= p <= 0.65, f"expected ~50% for 20, got {p}"
-        if dmg == 19:
-            assert 0.35 <= p <= 0.65, f"expected ~50% for 19, got {p}"
+    assert "凋零打击 → 5/2" in _wither_line(lc), _wither_line(lc)
+    probs = dict(top)
+    assert 0.5 <= probs.get(20, 0) <= 0.85, top
+    assert 0.15 <= probs.get(19, 0) <= 0.5, top
     print("OK thornmantle plague strike rush five overlay", total, note, top)
+
+
+def test_thornmantle_wither_lethal_19_is_certain():
+    """对手 19 血：凋零打 5/5 后最少也有 19，确定斩杀。"""
+    lc = LethalChecker(_thornmantle_wither_gs(19))
+    lc.overlay_board_face_damage()
+    _mc_max, prob, _rnd, _top = lc.overlay_face_stats()
+    assert prob >= 0.95, prob
+    assert "凋零打击 → 5/2" in _wither_line(lc), _wither_line(lc)
+    assert lc.overlay_red_prompt_ok()
+
+
+def test_thornmantle_wither_lethal_20_picks_two_thirds_line():
+    """对手 20 血：凋零打 5/5（2/3 斩）优于只打幼龙（1/3）与打 2/2 线（1/2）。"""
+    lc = LethalChecker(_thornmantle_wither_gs(20))
+    lc.overlay_board_face_damage()
+    _mc_max, prob, _rnd, _top = lc.overlay_face_stats()
+    assert 0.5 <= prob <= 0.85, prob
+    assert "凋零打击 → 5/2" in _wither_line(lc), _wither_line(lc)
+
+
+def test_thornmantle_wither_lethal_21_needs_two_two_line():
+    """对手 21 血：只有「凋零打 2/2 → 僵尸撞 3/3」能打到 21（1/2）。"""
+    lc = LethalChecker(_thornmantle_wither_gs(21))
+    lc.overlay_board_face_damage()
+    mc_max, prob, _rnd, _top = lc.overlay_face_stats()
+    assert mc_max == 21, mc_max
+    assert 0.25 <= prob <= 0.75, prob
+    assert "凋零打击 → 2/2" in _wither_line(lc), _wither_line(lc)
 
 
 def test_thornmantle_on_board_hold_attack_overlay():

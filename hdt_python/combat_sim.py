@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+from itertools import combinations
 from typing import Callable, List, Optional, Tuple
 
 from .board_damage import apply_divine_shield_to_hits
@@ -133,15 +134,16 @@ def apply_single_attack(fighter: dict, taunt: dict) -> int:
     return damage_dealt if taunt.get("lifesteal") else 0
 
 
-def kill_taunt_outcomes(
+def _attack_taunt_until_dead(
     fighters: List[dict],
     taunt: dict,
     other_taunts: List[dict],
-) -> List[Tuple[List[dict], int]]:
-    """击杀单个嘲讽后的场面。
+    order: Optional[List[int]] = None,
+) -> Optional[Tuple[List[dict], int]]:
+    """用攻击者打一个嘲讽直到它（含复生）死亡；返回 (攻击后 fighters, 吸血回血)。
 
-    旧实现对每次挥击做全排列 DFS，亡者大军等召出多个突袭后会指数爆炸卡死。
-    改为贪心：优先消耗不能打脸的突袭，再消耗其余随从（低攻优先，保留高攻打脸）。
+    order=None：贪心选攻击者（优先消耗不能打脸的突袭，再低攻，保留高攻打脸）。
+    order=[...]：按给定攻击者顺序出手；必须「恰好」用完才打死（提前死 = 有更小组合）。
     """
     from .rush_combat import buff_battlefiends_after_hero_attack
 
@@ -149,6 +151,7 @@ def kill_taunt_outcomes(
     t = copy.deepcopy(taunt)
     other = copy.deepcopy(other_taunts)
     heal = 0
+    queue = list(order) if order is not None else None
 
     def _swing_key(idx: int) -> tuple:
         f = fs[idx]
@@ -197,13 +200,20 @@ def kill_taunt_outcomes(
         guard += 1
         if guard > 64:
             break
-        candidates = [
-            i for i, f in enumerate(fs)
-            if f.get("attacks_left", 0) > 0 and f.get("health", 0) > 0
-        ]
-        if not candidates:
-            break
-        i = min(candidates, key=_swing_key)
+        if queue is not None:
+            if not queue:
+                break
+            i = queue.pop(0)
+            if fs[i].get("attacks_left", 0) <= 0 or fs[i].get("health", 0) <= 0:
+                return None
+        else:
+            candidates = [
+                i for i, f in enumerate(fs)
+                if f.get("attacks_left", 0) > 0 and f.get("health", 0) > 0
+            ]
+            if not candidates:
+                break
+            i = min(candidates, key=_swing_key)
         heal += apply_single_attack(fs[i], t)
         if fs[i].get("kind") in ("weapon", "hero"):
             buff_battlefiends_after_hero_attack(fs)
@@ -235,8 +245,89 @@ def kill_taunt_outcomes(
             ]
 
     if not taunt_is_dead(t):
-        return []
-    return [(fs, heal)]
+        return None
+    if queue:
+        return None  # 没用完就死了：不是最小组合
+    return fs, heal
+
+
+# 单个嘲讽：组合枚举的攻击者上限 / 模拟次数上限 / 保留结果数
+_COMBO_MAX_ATTACKERS = 4
+_COMBO_MAX_SIMS = 160
+_COMBO_KEEP = 8
+
+
+def _state_sig(units: List[dict]) -> tuple:
+    return tuple(sorted(
+        tuple(sorted((k, repr(v)) for k, v in u.items())) for u in units
+    ))
+
+
+def kill_taunt_outcomes(
+    fighters: List[dict],
+    taunt: dict,
+    other_taunts: List[dict],
+) -> List[Tuple[List[dict], int]]:
+    """击杀单个嘲讽后的候选场面 [(fighters, 吸血回血)]。
+
+    旧实现只返回贪心结果，排序规则一调（5af9f3e）就顾此失彼；法术/战吼选目标都靠
+    project_board_face_after_spell 打分，贪心低估会让折纸仙鹤等选错目标。
+    现在额外枚举「恰好打死它」的攻击者组合（同属性攻击者只试一个），按剩余打脸潜力
+    保留前若干种，并始终保留贪心结果，所以只会更好不会更差。
+    """
+    outcomes: List[Tuple[List[dict], int]] = []
+    greedy = _attack_taunt_until_dead(fighters, taunt, other_taunts)
+    if greedy is not None:
+        outcomes.append(greedy)
+    if any(f.get("ogre_misdirect") for f in fighters):
+        return outcomes
+
+    slots: List[int] = []
+    for i, f in enumerate(fighters):
+        if f.get("health", 0) > 0:
+            slots.extend([i] * max(0, int(f.get("attacks_left", 0) or 0)))
+    sigs = [
+        tuple(sorted((k, repr(v)) for k, v in f.items() if k not in ("entity_id", "zone_pos")))
+        for f in fighters
+    ]
+    seen = {_state_sig(o[0]) for o in outcomes}
+    tried: set = set()
+    extra: List[Tuple[List[dict], int]] = []
+    sims = 0
+    for k in range(1, min(_COMBO_MAX_ATTACKERS, len(slots)) + 1):
+        for combo in combinations(range(len(slots)), k):
+            if sims >= _COMBO_MAX_SIMS:
+                break
+            picked = [slots[j] for j in combo]
+            sym = tuple(sorted((sigs[i], picked.count(i)) for i in set(picked)))
+            if sym in tried:
+                continue
+            tried.add(sym)
+            sims += 1
+            # 攻击力升序：有圣盾用最低攻破盾，最后一击落在高攻上
+            order = sorted(picked, key=lambda i: (int(fighters[i].get("atk", 0) or 0), i))
+            out = _attack_taunt_until_dead(fighters, taunt, other_taunts, order)
+            if out is None:
+                continue
+            sig = _state_sig(out[0])
+            if sig in seen:
+                continue
+            seen.add(sig)
+            extra.append(out)
+
+    def potential(fs: List[dict]) -> int:
+        return sum(
+            int(f.get("atk", 0) or 0) * max(0, int(f.get("attacks_left", 0) or 0))
+            for f in fs
+            if int(f.get("health", 0) or 0) > 0 and f.get("can_face", True)
+        )
+
+    extra.sort(key=lambda o: (-potential(o[0]), o[1]))
+    # 嘲讽越多递归越深：保留数随嘲讽数递减（1~2 个: 8，3 个: 4，更多: 2）
+    n_taunts = 1 + len(other_taunts)
+    keep = _COMBO_KEEP if n_taunts <= 2 else (4 if n_taunts == 3 else 2)
+    return outcomes + extra[:max(0, keep - len(outcomes))]
+
 
 
 def find_best_taunt_clear_face(

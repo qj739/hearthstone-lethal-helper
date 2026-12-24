@@ -72,8 +72,9 @@ def test_army_of_the_dead_lethal_empty_board():
     lc = LethalChecker(gs)
     face = lc.overlay_board_face_damage()
     _, _, has = lc.calculate_lethal_potential()
-    assert face >= 10, (face, lc.overlay_spell_note(), lc.overlay_board_breakdown())
-    assert has, (face, has, lc.overlay_spell_note())
+    # 突袭当回合不能打脸（即使对手空场，见 e39ad02 规则校正），召出的食尸鬼不计脸伤
+    assert face == 0, (face, lc.overlay_spell_note(), lc.overlay_board_breakdown())
+    assert not has, (face, has, lc.overlay_spell_note())
 
 
 def test_army_of_the_dead_clears_taunt_then_face():
@@ -95,7 +96,8 @@ def test_army_of_the_dead_clears_taunt_then_face():
 
     lc = LethalChecker(gs)
     face = lc.overlay_board_face_damage()
-    assert face >= 4, (face, lc.overlay_spell_note(), lc.overlay_board_breakdown())
+    # 食尸鬼可以解掉 1/1 嘲讽，但突袭当回合不能打脸
+    assert face == 0, (face, lc.overlay_spell_note(), lc.overlay_board_breakdown())
 
 
 if __name__ == "__main__":

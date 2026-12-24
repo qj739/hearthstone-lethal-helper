@@ -78,7 +78,14 @@ def test_overlay_red_prompt_ok_on_opponent_turn():
     lc._overlay_mc_max = 13
     lc._overlay_lethal_prob = 1.0
     lc._overlay_uses_random = False
-    lc.get_opponent_effective_hp = lambda: 13
+    # 变红阈值自 eb72023 起走 _overlay_line_threshold_hp（读对手英雄真实血量），
+    # mock get_opponent_effective_hp 不再生效，直接放一个 13 血的对手英雄。
+    opp = gs.get_entity(50)
+    opp.cardtype = "HERO"
+    opp.controller = 1
+    opp.health = 13
+    opp.tags["ARMOR"] = 0
+    gs.hero_entity_ids[1] = 50
 
     assert lc.is_opponent_turn()
     assert not lc.is_local_turn()

@@ -75,7 +75,9 @@ def test_sludge_belcher_chaos_strike_face():
 
     # 先法混乱打击；6/6 解淤泥，2/2 解亡语 1/2 泥浆，英雄 +2 打脸（6/6 已用完攻击次数）
     assert total == 2, f"expected 2 face, got {total}"
-    assert board == 2, f"board face expected 2, got {board}"
+    # 英雄 +2 打脸计入「英雄加攻」分项（浮层显示「英2」）；旧实现清嘲后整笔记入随从
+    assert board == 0, f"board face expected 0, got {board}"
+    assert checker.overlay_hero_buff_face() == 2
     assert spell == 0, f"spell face expected 0, got {spell}"
     assert pure == 0, f"pure board without spell expected 0, got {pure}"
     assert "混乱打击" in note

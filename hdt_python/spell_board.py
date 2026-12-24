@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import contextvars
 import json
 import random
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field
 from enum import IntEnum
@@ -60,6 +62,8 @@ class SpellApplyResult:
     broke_enemy_hero_shield: bool = False
     # 饮血术等：刷新英雄技能（含双英雄技能），序列后可再点一次
     refresh_hero_powers: int = 0
+    # direct_face_damage 中由并入序列的英雄技能（火冲等）造成的部分，供分项归入「技能」
+    hero_power_face_damage: int = 0
 
 
 @dataclass(frozen=True)
@@ -556,6 +560,51 @@ def _resolve_allow_no_taunt_minion_targets(
     )
 
 
+# 指定目标方案：{手牌实体 id: 目标随从实体 id}。由 LethalChecker 在「有随机打敌方随从
+# 收益」的线里设置（棘嗣幼龙回合结束随机攻击、随机分配伤害的法术等）：此时削减/清掉
+# 非嘲讽随从能提高打脸期望，而默认规则「无嘲讽不点非嘲讽随从」会让这类法术什么都不做。
+_SPELL_TARGET_PLAN: contextvars.ContextVar = contextvars.ContextVar(
+    "spell_target_plan", default=None,
+)
+
+
+class SpellTargetPlan:
+    """一条候选线的指定目标；used 记录哪些手牌确实走了「选随从目标」。"""
+
+    def __init__(self, targets: Optional[Dict[int, int]] = None):
+        self.targets: Dict[int, int] = dict(targets or {})
+        self.used: set = set()
+
+    def key(self) -> tuple:
+        return tuple(sorted(self.targets.items()))
+
+
+@contextmanager
+def spell_target_plan(plan: Optional[SpellTargetPlan]):
+    """在 with 块内让指定手牌只打指定目标（plan 为 None 时不改变任何行为）。"""
+    token = _SPELL_TARGET_PLAN.set(plan)
+    try:
+        yield plan
+    finally:
+        _SPELL_TARGET_PLAN.reset(token)
+
+
+def current_spell_target_plan() -> Optional[SpellTargetPlan]:
+    return _SPELL_TARGET_PLAN.get()
+
+
+def forced_spell_target(card: Optional["Entity"]) -> Optional[int]:
+    """当前方案给这张牌指定的目标实体 id（无方案或未指定时为 None）。"""
+    plan = _SPELL_TARGET_PLAN.get()
+    if plan is None or card is None:
+        return None
+    eid = getattr(card, "entity_id", None)
+    if eid is None or eid not in plan.targets:
+        return None
+    plan.used.add(eid)
+    return plan.targets[eid]
+
+
 def _iter_spell_minion_target_indices(
     taunts: List[dict],
     *,
@@ -565,7 +614,19 @@ def _iter_spell_minion_target_indices(
     """
     斩杀模拟：单体法术点随从时，场上仍有嘲讽则只试嘲讽随从；
     无嘲讽时默认不用法术点随从；清场指向性法术可遍历存活敌方随从。
+    指定目标方案（spell_target_plan）给这张牌指定了目标时，只返回该目标（不受上述限制）。
     """
+    forced = forced_spell_target(card)
+    if forced is not None:
+        for i, t in enumerate(taunts):
+            if (
+                t.get("entity_id") == forced
+                and t.get("health", 0) > 0
+                and t.get("kind") != "hero"
+                and not t.get("spell_immune")
+            ):
+                return [i]
+        return []
     allow_all_without_taunt = _resolve_allow_no_taunt_minion_targets(
         allow_no_taunt_minion_targets=allow_all_without_taunt,
         card=card,
@@ -767,12 +828,12 @@ def _apply_optimal_single_target_damage(
             _remove_dead_taunts(ts)
         return direct + project_board_face_after_spell(ts, fs, board_shield)
 
-    if _can_spell_hit_enemy_face(taunts):
+    if _can_spell_hit_enemy_face(taunts) and forced_spell_target(_kw.get("card")) is None:
         face_score = _score(True, None)
         best_score = face_score
         best_face_hit = True
 
-    for i in _iter_spell_minion_target_indices(taunts):
+    for i in _iter_spell_minion_target_indices(taunts, card=_kw.get("card")):
         s = _score(False, i)
         if s > best_score:
             best_score = s
@@ -2162,6 +2223,10 @@ def spell_script_damage(
         tag = tags.get(key)
         if tag is not None and int(tag) > 0:
             return int(tag)
+    if default <= 0:
+        # 无脚本伤害也无默认基底：法强加成本身不是伤害。
+        # 旧实现返回 0+bonus，星体平衡的星火术（法强+1）被当成「脚本伤害 1」覆盖掉真实的 6。
+        return 0
     bonus = int(tags.get("CURRENT_SPELLPOWER_BASE", 0) or 0)
     return default + bonus
 
@@ -2182,7 +2247,18 @@ def spell_estimate_trim_damage(
     if dmg > 0:
         return scaled_spell_damage(dmg, spell_power=spell_power)
     if defn.uses_random:
-        return scaled_spell_damage(4, spell_power=spell_power)
+        # 随机伤害的打脸上限：对空场面结算（无随从可分摊，随机伤害全落英雄）。
+        # 旧实现固定按 4 估，亮边骨刃乱舞（6）等会被低估，导致上界剪枝误剪斩杀线。
+        floor = scaled_spell_damage(4, spell_power=spell_power)
+        try:
+            res = defn.apply(
+                [], [], mult=1, enemy_shield=False,
+                card=card, gs=gs, player_id=player_id,
+                spell_power=spell_power, rng=random.Random(0),
+            )
+            return max(floor, int(_coerce_spell_apply_result(res).direct_face_damage))
+        except Exception:
+            return floor
     try:
         taunts = _sim_enemy_board_for_apply(gs, player_id)
         res = defn.apply(
@@ -3043,12 +3119,37 @@ def spell_sequence_mana_left(
     """
     if mana_budget is None:
         return None
+    return _spell_sequence_mana_walk(sequence, mana_budget)[0]
+
+
+def spell_sequence_has_unaffordable(
+    sequence: List["SpellPlayStep"],
+    mana_budget: Optional[int],
+) -> bool:
+    """序列里是否有原牌因法力不足被模拟跳过（「空过」）。
+
+    这样的线实际等价于它的可负担子序列；其终态指纹不能登记进置换表，
+    否则会挡掉真正合法的子序列线（2026-08 火羽凤凰 + 恶魔之爪漏斩）。
+    无法力上限时视为全部可负担。
+    """
+    if mana_budget is None:
+        return False
+    return _spell_sequence_mana_walk(sequence, mana_budget)[1]
+
+
+def _spell_sequence_mana_walk(
+    sequence: List["SpellPlayStep"],
+    mana_budget: int,
+) -> Tuple[int, bool]:
+    """返回 (剩余法力, 是否有原牌因法力不足被跳过)。"""
+    skipped_original = False
     mana_left = mana_budget
     from .spell_p0_direct import _frozen_touch_infused
 
     pending: List[SpellPlayStep] = []
     idx = 0
     while idx < len(sequence) or pending:
+        from_pending = bool(pending)
         if pending:
             defn, cost, card = pending.pop(0)
         else:
@@ -3056,11 +3157,15 @@ def spell_sequence_mana_left(
             idx += 1
 
         if cost > mana_left:
+            if not from_pending:
+                skipped_original = True
             continue
 
         cid = _spell_card_id(card) or (defn.card_ids[0] if defn.card_ids else "")
         step_spent, mana_left = _mana_for_drink_step(cid, cost, mana_left)
         if step_spent <= 0 and cost > 0:
+            if not from_pending:
+                skipped_original = True
             continue
 
         # 用空场面 apply 只取衍生手牌，避免与完整模拟重复计伤
@@ -3097,7 +3202,7 @@ def spell_sequence_mana_left(
             bounce_cost = bounce.base_cost if bounce else 2
             if mana_left >= bounce_cost:
                 mana_left -= bounce_cost
-    return mana_left
+    return mana_left, skipped_original
 
 # 初始之火 → 传承之火（HJSON：衍生牌 id 为 SW_108t，Core/原版均共用）
 FLAME_CHAIN_NEXT = {
@@ -3249,6 +3354,7 @@ def _merge_spell_result(total: SpellApplyResult, res: SpellApplyResult) -> None:
     if res.broke_enemy_hero_shield:
         total.broke_enemy_hero_shield = True
     total.refresh_hero_powers += int(res.refresh_hero_powers or 0)
+    total.hero_power_face_damage += int(res.hero_power_face_damage or 0)
     # drinks_after / add_hand_spell_id 由 apply_spell_sequence 消费，不累计到 total
 
 
@@ -3277,6 +3383,8 @@ def _merge_step_result(
         total.battlecry_face_damage += face
     else:
         total.direct_face_damage += face
+        if getattr(card, "cardtype", None) == "HERO_POWER":
+            total.hero_power_face_damage += face
     if res.broke_enemy_hero_shield:
         total.broke_enemy_hero_shield = True
     total.refresh_hero_powers += int(res.refresh_hero_powers or 0)

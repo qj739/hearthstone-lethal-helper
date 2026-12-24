@@ -165,6 +165,11 @@ _DEATHRATTLE_SPECS: Dict[str, DeathrattleDef] = {
     "CORE_SW_439": DeathrattleDef(DrKind.SUMMON_ENEMY, summon_atk=2, summon_health=1, summon_count=1),
 }
 
+# 缺口清单里有、但有意不注册的回合结束卡（不造成打脸，注册反而会误算伤害）
+END_TURN_INTENTIONALLY_UNREGISTERED = frozenset({
+    "TOY_820",  # 废弃电子玩偶：回合结束消灭低攻随从
+})
+
 # 回合结束（含旧清单）
 _END_TURN_SPECS: Dict[str, EndTurnDef] = {
     "TOY_824": EndTurnDef(

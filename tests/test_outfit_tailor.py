@@ -5,6 +5,8 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _testutil import fill_deck  # noqa: E402
 
 from hdt_python.power_parser import GameState
 from hdt_python.lethal_checker import LethalChecker
@@ -22,6 +24,7 @@ def _hero(gs, eid, pid, *, mana=10):
     h.tags["NUM_ATTACKS_THIS_TURN"] = 0
     h.tags["EXHAUSTED"] = 0
     gs.hero_entity_ids[pid] = eid
+    fill_deck(gs, pid)
     return h
 
 

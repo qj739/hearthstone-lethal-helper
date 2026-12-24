@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""测试 BUFF 后攻击力读取（ATK / 479 / 4472）"""
+"""测试攻击力读取：以 ATK 为准，不读含义不明的 tag 479；无 ATK 时 4472 兜底。"""
 
 import sys
 from pathlib import Path
@@ -41,22 +41,22 @@ def test_zero_attack_deathrattle_stale_4472():
     assert effective_attack_from_tags(tags) == 0
 
 
-def test_zero_attack_from_479_only():
-    """无 ATK 时仍可用 479=0 表示 0 攻。"""
-    tags = {"479": 0, "4472": 5}
+def test_479_ignored_when_atk_present():
+    """0 攻武器（魔法智慧之球）：479 被写成耐久 3 时仍按 ATK=0。"""
+    tags = {"ATK": 0, "479": 3}
     assert effective_attack_from_tags(tags) == 0
 
 
-def test_fallback_to_479_when_atk_missing():
-    """仅写 479 的旧测试/日志片段仍能读到攻。"""
-    tags = {"479": 8, "4472": 1}
-    assert effective_attack_from_tags(tags) == 8
+def test_479_alone_not_read_as_attack():
+    """只有 479、没有 ATK/4472：不把 479 当攻击力。"""
+    tags = {"479": 8}
+    assert effective_attack_from_tags(tags) == 0
 
 
-def test_buffed_weapon_479_over_stale_atk():
-    """BUFF 武器：479=6 已更新但 ATK 仍为牌面 4 时应读 6。"""
+def test_atk_wins_over_higher_479():
+    """ATK=4、479=6：以 ATK 为准（479 不在公开 GameTag 枚举里，常为残留值）。"""
     tags = {"ATK": 4, "479": 6, "4472": 4}
-    assert effective_attack_from_tags(tags) == 6
+    assert effective_attack_from_tags(tags) == 4
 
 
 def test_entity_sync_after_tag_change():
@@ -75,8 +75,8 @@ if __name__ == "__main__":
     test_hand_prefers_atk_over_stale_high_479()
     test_spawn_before_479_set()
     test_zero_attack_deathrattle_stale_4472()
-    test_zero_attack_from_479_only()
-    test_fallback_to_479_when_atk_missing()
-    test_buffed_weapon_479_over_stale_atk()
+    test_479_ignored_when_atk_present()
+    test_479_alone_not_read_as_attack()
+    test_atk_wins_over_higher_479()
     test_entity_sync_after_tag_change()
     print("all passed")

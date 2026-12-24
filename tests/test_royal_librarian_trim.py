@@ -61,8 +61,9 @@ def test_silence_unlocks_face():
         defn, _Card(7, "CORE_SW_066", 4), taunts, fighters,
         defender_shield=False, player_id=1,
     )
-    # 不解嘲时也可能用随从解嘲后有残余脸伤；沉默应额外抬高可打脸量
-    assert unlock >= 7, unlock
+    # 不沉默：2/1+3/8 合力撞死 3/5 嘲讽，7/8 打脸 7；沉默后 7+2+3=12 全打脸 → 多出 5。
+    # （旧贪心清嘲只算出 5 的基准，增量被高估成 7）
+    assert unlock == 5, unlock
 
 
 def test_trim_keeps_librarian_when_hand_full():

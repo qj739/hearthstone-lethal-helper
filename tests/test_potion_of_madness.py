@@ -5,6 +5,8 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _testutil import fill_deck  # noqa: E402
 
 from hdt_python.power_parser import GameState
 from hdt_python.lethal_checker import LethalChecker
@@ -27,6 +29,7 @@ def _hero(gs, eid, pid, mana=10, used=0):
     h.tags["NUM_ATTACKS_THIS_TURN"] = 0
     h.tags["EXHAUSTED"] = 0
     gs.hero_entity_ids[pid] = eid
+    fill_deck(gs, pid)
 
 
 def _minion(gs, eid, pid, atk, hp, *, taunt=False, card_id="", frozen=False):
@@ -188,7 +191,8 @@ def test_potion_sludge_and_22_taunt_interleave_face():
     assert board == 0, f"board face expected 0, got {board}"
     assert spell == 2, f"spell face expected 2 (stolen), got {spell}"
     assert "疯狂药水" in note
-    assert "法术穿插" in note
+    # 先偷 2/2 嘲讽（先法后攻）与法术穿插同为 2 打脸，选更简单的顺序即可
+    assert "法术穿插" in note or "先法后攻" in note, note
     print("OK potion sludge+22 taunt interleave", total, note)
 
 

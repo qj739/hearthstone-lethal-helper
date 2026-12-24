@@ -17,10 +17,29 @@ from .spell_board import (
 
 
 def _apply_multi_strike(taunts, fighters, *, mult, enemy_shield, spell_power=0, **_kw) -> SpellApplyResult:
-    """多重打击：+2 攻；额外一次仅能攻击敌方随从。"""
+    """多重打击：英雄 +2 攻；本回合可额外攻击一次，但只能打敌方随从。
+
+    _add_temp_hero_attack 会把加攻并入已有英雄挥击（c709f3a），连调两次只会变成
+    一次 +4，额外那次攻击就丢了。这里加攻一次，再单独追加一次只打随从的挥击。
+    """
     atk = _sd(2, mult=mult, spell_power=spell_power)
     _add_temp_hero_attack(fighters, atk, can_face=True)
-    _add_temp_hero_attack(fighters, atk, can_face=False)
+    swing_atk = atk
+    for fighter in fighters:
+        if (
+            fighter.get("kind") in ("hero", "weapon")
+            and fighter.get("attacks_left", 0) > 0
+            and fighter.get("health", 0) > 0
+        ):
+            swing_atk = int(fighter.get("atk", 0) or 0)
+            break
+    fighters.append({
+        "kind": "hero",
+        "atk": swing_atk,
+        "health": 10**9,
+        "attacks_left": 1,
+        "can_face": False,
+    })
     return SpellApplyResult()
 
 

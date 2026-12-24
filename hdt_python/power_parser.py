@@ -215,7 +215,7 @@ class Entity:
         return _is_able_to_attack(self, True, False, True)
 
     def sync_attack_from_tags(self):
-        """从标签同步攻击力（ATK 与 479 取较大值，4472 作回退）。"""
+        """从标签同步攻击力（以 ATK 为准，4472 作回退；不使用含义不明的 tag 479）。"""
         from .board_damage import effective_attack_from_tags
 
         self.atk = effective_attack_from_tags(self.tags)
@@ -241,6 +241,9 @@ class GameState:
     """游戏状态（仿照HDT的Game类）"""
 
     def __init__(self):
+        # 斩杀计算期间的 get_board 缓存（LethalChecker 开始计算时设为 {}，结束时设回 None）。
+        # 一次计算中场面不变，但 get_board 会被调用上万次、每次扫描全部实体。
+        self._board_memo: Optional[Dict[int, list]] = None
         self.entities: Dict[int, Entity] = {}
         self.game_entity_id: Optional[int] = None
         self.player_ids: Dict[int, int] = {}  # entity_id -> player_id
@@ -344,6 +347,17 @@ class GameState:
 
     def get_board(self, player_id: int):
         """获取场面随从（以战场槽位表为准，过滤残留实体）"""
+        memo = getattr(self, "_board_memo", None)
+        if memo is not None:
+            hit = memo.get(player_id)
+            if hit is not None:
+                return list(hit)
+        result = self._get_board_uncached(player_id)
+        if memo is not None:
+            memo[player_id] = list(result)
+        return result
+
+    def _get_board_uncached(self, player_id: int):
         from .board_damage import is_board_entity, collect_board_minions
 
         slots = self.board_slots.get(player_id, {})
@@ -1529,7 +1543,7 @@ class PowerLogParser(LogWatcher):
 
         elif tag == "COST" and int_value is not None:
             entity.cost = int_value
-        elif tag in ("ATK", "479", "4472") and int_value is not None:
+        elif tag in ("ATK", "4472") and int_value is not None:
             entity.sync_attack_from_tags()
         elif tag == "TAG_SCRIPT_DATA_NUM_1" and int_value is not None:
             entity.sync_attack_from_tags()

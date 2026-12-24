@@ -36,6 +36,68 @@ _HERO_GRAVEYARD_RE = re.compile(
 )
 
 
+_GS_PREFIX = "GameState.DebugPrintPower() -"
+_TAG_TO_HAND_RE = re.compile(
+    r"TAG_CHANGE Entity=\[[^\]]*\bid=(\d+)[^\]]*\] tag=ZONE value=HAND\b"
+)
+_FULL_CREATE_RE = re.compile(r"FULL_ENTITY - Creating ID=(\d+)\b")
+_ENTITY_UPDATE_RE = re.compile(
+    r"(?:FULL_ENTITY|SHOW_ENTITY|CHANGE_ENTITY) - Updating Entity=\[[^\]]*\bid=(\d+)"
+)
+_INLINE_ZONE_HAND_RE = re.compile(r"^\s*tag=ZONE value=HAND\b")
+_PLAY_BLOCK_RE = re.compile(
+    r"BLOCK_START BlockType=PLAY Entity=\[[^\]]*\bid=(\d+)[^\]]*\bplayer=(\d+)\]"
+)
+
+
+def cards_entering_hand(lines: List[str], start: int, end: int) -> set:
+    """[start, end) 区间内新进入手牌的实体 id（抽牌、发现、生成、回手）。"""
+    entered: set = set()
+    current: Optional[int] = None
+    for ln in lines[start:end]:
+        if _GS_PREFIX not in ln:
+            continue
+        body = ln.split(_GS_PREFIX, 1)[1]
+        m = _TAG_TO_HAND_RE.search(body)
+        if m:
+            entered.add(int(m.group(1)))
+            current = None
+            continue
+        m = _FULL_CREATE_RE.search(body) or _ENTITY_UPDATE_RE.search(body)
+        if m:
+            current = int(m.group(1))
+            continue
+        if current is not None and _INLINE_ZONE_HAND_RE.search(body):
+            entered.add(current)
+            continue
+        if not body.strip().startswith("tag="):
+            current = None  # 不是行内 tag：当前实体（FULL/SHOW_ENTITY）的标签块已结束
+    return entered
+
+
+def played_cards(lines: List[str], start: int, end: int, player_id: int) -> List[int]:
+    """[start, end) 区间内该玩家打出的实体 id（BLOCK_START BlockType=PLAY）。"""
+    out: List[int] = []
+    for ln in lines[start:end]:
+        if _GS_PREFIX not in ln:
+            continue
+        m = _PLAY_BLOCK_RE.search(ln)
+        if m and int(m.group(2)) == player_id:
+            out.append(int(m.group(1)))
+    return out
+
+
+def new_cards_played_in_turn(
+    lines: List[str], start: int, end: int, player_id: int,
+) -> List[int]:
+    """斩杀回合里打出的牌中，回合开始后才进手的那些（抽到/发现/生成）。
+
+    返回空列表 = 打出的牌回合开始时都在手上：回合初就存在这条斩杀线。
+    """
+    entered = cards_entering_hand(lines, start, end)
+    return [eid for eid in played_cards(lines, start, end, player_id) if eid in entered]
+
+
 @dataclass
 class LethalSnapshot:
     overlay: int = 0
@@ -61,6 +123,8 @@ class GameReport:
     note: str = ""
     end_type: str = ""
     final_judge: str = ""
+    # 斩杀回合里打出、但回合开始后才进手的牌；None = 未能判断，[] = 都是回合初就在手上的
+    new_cards_played: Optional[List[int]] = None
 
 
 def lethal_snapshot(gs: GameState) -> LethalSnapshot:
@@ -249,6 +313,11 @@ def analyze_split_file(path: Path) -> GameReport:
         if send_idx is not None:
             checkpoints["pre_kill"] = send_idx
 
+        if turn_idx is not None:
+            rep.new_cards_played = new_cards_played_in_turn(
+                lines, turn_idx, before + 1, local,
+            )
+
         snaps = parse_with_snapshots(lines, label, checkpoints)
         rep.kill_turn_start = snaps.get("turn")
         rep.pre_kill = snaps.get("pre_kill")
@@ -266,7 +335,12 @@ def analyze_split_file(path: Path) -> GameReport:
             elif ts.opp_hp > 0 and ts.overlay >= ts.opp_hp:
                 rep.final_judge = "❌ 回合初场攻够但未判斩"
             elif pk and pk.lethal:
-                rep.final_judge = "— 中途才成立"
+                # 回放用的是同一个算法：它在回合初没算出来不代表真的不能斩。
+                # 打出的牌回合初都在手上 → 回合初就有这条线 → 算法漏算。
+                if rep.new_cards_played == []:
+                    rep.final_judge = "❌ 回合初漏算（打出的牌回合初都在手上）"
+                else:
+                    rep.final_judge = "— 中途才成立"
             elif rep.end_type == "英雄击杀":
                 rep.final_judge = "❌ 漏算斩杀"
             else:

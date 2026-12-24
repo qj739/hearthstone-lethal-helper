@@ -15,6 +15,7 @@
 import os
 import re
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -57,7 +58,7 @@ from hdt_python.log_watcher import LogWatcherManager, find_power_log_path, insta
 from hdt_python.board_damage import board_active_turn_for_display, living_taunt_minions
 from hdt_python.power_parser import PowerLogParser, GameState
 from hdt_python.lethal_checker import LethalChecker, MIN_LETHAL_PROMPT_PROB
-from hdt_python.lethal_miss_audit import LethalMissAuditor
+from hdt_python.lethal_miss_audit import LethalMissAuditor, is_local_action_tag
 from hdt_python.arena_season_bulk import register_arena_season_gap
 
 register_arena_season_gap()
@@ -152,7 +153,32 @@ class HearthstoneTracker:
             self.overlay.set_action_callbacks(
                 on_settings=self._open_overlay_settings,
                 on_close=self._on_overlay_close,
+                on_report=self._on_report_miss_clicked,
             )
+
+    def _on_report_miss_clicked(self) -> None:
+        """浮层「报漏」：后台保存本局日志（已匿名）+ 现场 JSON，不阻塞浮层消息线程。"""
+        if getattr(self, "_report_in_progress", False):
+            return
+        self._report_in_progress = True
+
+        def _job() -> None:
+            from hdt_python.lethal_miss_audit import write_manual_report
+            try:
+                path = write_manual_report(
+                    self.game_state, self.power_parser, self.lethal_checker,
+                )
+                print(f"\n📝 已保存漏斩报告: {path}\n   在 Cursor 输入：有漏斩，请回溯\n")
+                if self.overlay:
+                    self.overlay.flash_header("已保存漏斩报告 ✓", 3.0)
+            except Exception as e:
+                print(f"[报漏] 保存失败: {e}")
+                if self.overlay:
+                    self.overlay.flash_header("报漏失败，见控制台", 4.0)
+            finally:
+                self._report_in_progress = False
+
+        threading.Thread(target=_job, name="ManualMissReport", daemon=True).start()
 
     def _open_overlay_settings(self) -> None:
         from overlay_settings_ui import open_settings_dialog_async
@@ -237,16 +263,9 @@ class HearthstoneTracker:
                 hero_ids = self.game_state.hero_entity_ids
                 if opp and hero_ids.get(opp) == getattr(entity, "entity_id", None):
                     self._invalidate_lethal_overlay(immediate=True)
-            # 漏斩审计：动手后才亮的提示不算「回合初」
-            local = self.game_state.local_player_id
-            if tag in ("JUST_PLAYED", "NUM_ATTACKS_THIS_TURN") and local is not None:
-                if self.game_state.is_entity_controlled_by(entity, local):
-                    try:
-                        acted = int(value) >= 1
-                    except (TypeError, ValueError):
-                        acted = bool(value)
-                    if acted:
-                        self.miss_auditor.on_local_action()
+            # 漏斩审计：动手后才亮的提示不算「回合初」（打牌/攻击/点技能/激活地标）
+            if is_local_action_tag(self.game_state, entity, tag, value):
+                self.miss_auditor.on_local_action()
             immediate = tag in (
                 "EXHAUSTED", "NUM_ATTACKS_THIS_TURN", "1196", "JUST_PLAYED",
                 "TURN", "CURRENT_PLAYER", "POWERED_UP", "COMBO_ACTIVE", "DAMAGE",

@@ -405,7 +405,10 @@ class Overlay:
         self._show_menu_bar = True
         self._on_settings = None
         self._on_close = None
+        self._on_report = None
+        self._header_flash: Tuple[str, float] = ("", 0.0)
         self._user_closed = False
+        self._report_btn_rect = (0, 0, 0, 0)
         self._settings_btn_rect = (0, 0, 0, 0)
         self._close_btn_rect = (0, 0, 0, 0)
         self._menu_bar_rect = (0, 0, 0, 0)
@@ -442,10 +445,12 @@ class Overlay:
         *,
         on_settings=None,
         on_close=None,
+        on_report=None,
     ) -> None:
-        """菜单栏「设置」与右上角关闭按钮回调（在 overlay 消息线程触发）。"""
+        """菜单栏「报漏」「设置」与右上角关闭按钮回调（在 overlay 消息线程触发）。"""
         self._on_settings = on_settings
         self._on_close = on_close
+        self._on_report = on_report
 
     @property
     def is_user_closed(self) -> bool:
@@ -470,6 +475,7 @@ class Overlay:
     def _update_chrome_layout(self, w: int) -> None:
         if not self._show_menu_bar:
             self._menu_bar_rect = (0, 0, 0, 0)
+            self._report_btn_rect = (0, 0, 0, 0)
             self._settings_btn_rect = (0, 0, 0, 0)
             self._close_btn_rect = (0, 0, 0, 0)
             return
@@ -486,6 +492,12 @@ class Overlay:
         self._menu_bar_rect = (0, top, w, top + bar_h)
         self._close_btn_rect = (close_left, top + 2, close_right, top + bar_h - 2)
         self._settings_btn_rect = (settings_left, top + 2, settings_right, top + bar_h - 2)
+        # 「报漏」：自己看出斩杀但浮层没变红时点一下，保存本局日志与现场
+        report_w = self._scaled(40)
+        report_right = settings_left - gap
+        self._report_btn_rect = (
+            report_right - report_w, top + 2, report_right, top + bar_h - 2,
+        )
 
     @staticmethod
     def _point_in_rect(x: int, y: int, rect: Tuple[int, int, int, int]) -> bool:
@@ -509,10 +521,27 @@ class Overlay:
             return "close"
         if self._point_in_rect(x, y, self._settings_btn_rect):
             return "settings"
+        if self._point_in_rect(x, y, self._report_btn_rect):
+            return "report"
         return None
 
     def _invoke_settings(self) -> None:
         cb = self._on_settings
+        if cb:
+            cb()
+
+    def flash_header(self, text: str, seconds: float = 3.0) -> None:
+        """菜单栏标题临时显示一条提示（如「已保存漏斩报告」），到时自动恢复。"""
+        self._header_flash = (text or "", time.time() + max(0.5, seconds))
+
+    def _current_header_text(self) -> str:
+        text, until = self._header_flash
+        if text and time.time() < until:
+            return text
+        return self._header_text
+
+    def _invoke_report(self) -> None:
+        cb = self._on_report
         if cb:
             cb()
 
@@ -943,7 +972,7 @@ class Overlay:
         btn_bg = tuple(
             int(bar_bg[i] * 0.75 + fg_rgb[i] * 0.25) for i in range(3)
         )
-        for rect in (self._settings_btn_rect, self._close_btn_rect):
+        for rect in (self._report_btn_rect, self._settings_btn_rect, self._close_btn_rect):
             l, t, r, b = rect
             btn_rect = RECT(l, t, r, b)
             btn_brush = gdi32.CreateSolidBrush(RGB(*btn_bg))
@@ -952,18 +981,26 @@ class Overlay:
 
         menu_fg = RGB(*fg_rgb)
         self._draw_settings_icon(hdc, self._settings_btn_rect, fg_rgb, btn_bg)
-        if self._show_header and self._header_text:
-            title_w, title_h = self._text_extent(hdc, self._fonts["info"], self._header_text)
-            title_right = self._settings_btn_rect[0] - self._scaled(8)
+        header_text = self._current_header_text()
+        if self._show_header and header_text:
+            title_w, title_h = self._text_extent(hdc, self._fonts["info"], header_text)
+            title_right = self._report_btn_rect[0] - self._scaled(8)
             title_x = max(self._pad_x, (title_right - title_w) // 2)
             title_y = top + max(2, (bar_h - title_h) // 2)
             muted = tuple(
                 int(fg_rgb[i] * 0.65 + bg_rgb[i] * 0.35) for i in range(3)
             )
             self._draw_text_at(
-                hdc, self._fonts["info"], self._header_text,
+                hdc, self._fonts["info"], header_text,
                 title_x, title_y, RGB(*muted),
             )
+        report_label = "报漏"
+        rep_w, rep_h = self._text_extent(hdc, self._fonts["info"], report_label)
+        rl, rt, rr, rb = self._report_btn_rect
+        self._draw_text_at(
+            hdc, self._fonts["info"], report_label,
+            (rl + rr) // 2 - rep_w // 2, (rt + rb) // 2 - rep_h // 2, menu_fg,
+        )
         close_cx = (self._close_btn_rect[0] + self._close_btn_rect[2]) // 2
         close_cy = (self._close_btn_rect[1] + self._close_btn_rect[3]) // 2
         close_label = "×"
@@ -1061,6 +1098,9 @@ class Overlay:
             btn = self._chrome_button_at(x, y)
             if btn == "settings":
                 self._invoke_settings()
+                return 0
+            if btn == "report":
+                self._invoke_report()
                 return 0
             if btn == "close":
                 self._invoke_close()

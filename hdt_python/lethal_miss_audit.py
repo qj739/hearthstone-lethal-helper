@@ -20,6 +20,35 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 _MISS_DIR_NAME = "lethal_misses"
 
 
+def is_local_action_tag(gs: "GameState", entity, tag: str, value) -> bool:
+    """这次标签变化是否表示「我方动手了」：打出牌、攻击、点英雄技能、激活地标。
+
+    漏斩审计据此区分「回合初就变红」与「动手后才变红」。只看打牌/攻击时，
+    法师先点火冲、DK 先召食尸鬼后才变红，会被误当成回合初就识别了。
+    """
+    local = getattr(gs, "local_player_id", None)
+    if local is None or entity is None:
+        return False
+    if not gs.is_entity_controlled_by(entity, local):
+        return False
+    try:
+        acted = int(value) >= 1
+    except (TypeError, ValueError):
+        acted = bool(value)
+    if not acted:
+        return False
+    if tag in ("JUST_PLAYED", "NUM_ATTACKS_THIS_TURN"):
+        return True
+    from .board_damage import entity_cardtype
+
+    ctype = entity_cardtype(entity)
+    if tag == "EXHAUSTED" and ctype in ("HERO_POWER", "LOCATION"):
+        return True
+    if tag == "LOCATION_ACTION_COOLDOWN" and ctype == "LOCATION":
+        return True
+    return False
+
+
 def miss_reports_dir() -> Path:
     try:
         from .app_paths import is_frozen, user_data_dir
@@ -64,6 +93,7 @@ class MissReport:
     diagnosis: str = ""
     report_path: str = ""
     game_log: str = ""
+    scene: str = ""  # 手动上报：解析后的现场 JSON 路径
 
 
 class LethalMissAuditor:
@@ -77,6 +107,9 @@ class LethalMissAuditor:
         self._lock = threading.Lock()
         self._had_prompt = False
         self._prompted_before_action = False
+        # 按「我方回合」记录（斩杀回合）：整局标记会让前几回合红过一次就掩盖之后所有漏斩
+        self._turn_had_prompt = False
+        self._turn_prompted_before_action = False
         self._local_acted_this_turn = False
         self._samples: List[OverlaySample] = []
         self._max_samples = 60
@@ -90,13 +123,17 @@ class LethalMissAuditor:
         with self._lock:
             self._had_prompt = False
             self._prompted_before_action = False
+            self._turn_had_prompt = False
+            self._turn_prompted_before_action = False
             self._local_acted_this_turn = False
             self._samples.clear()
 
     def on_local_turn_start(self) -> None:
-        """我方回合开始：清空「本回合是否已动手」。"""
+        """我方回合开始：清空「本回合是否已动手」与本回合提示标记。"""
         with self._lock:
             self._local_acted_this_turn = False
+            self._turn_had_prompt = False
+            self._turn_prompted_before_action = False
 
     def on_local_action(self) -> None:
         """我方打出牌 / 攻击等：之后的提示算「打一半才发现」。"""
@@ -118,8 +155,10 @@ class LethalMissAuditor:
             before = not self._local_acted_this_turn
             if prompt_lethal or show_lethal:
                 self._had_prompt = True
+                self._turn_had_prompt = True
                 if before:
                     self._prompted_before_action = True
+                    self._turn_prompted_before_action = True
             sample = OverlaySample(
                 ts=time.time(),
                 prompt=bool(prompt_lethal),
@@ -160,8 +199,9 @@ class LethalMissAuditor:
             opp_conceded = _any_player_entity_playstate(gs, opp, ("CONCEDED", 8))
 
         with self._lock:
-            prompted = self._had_prompt
-            early = self._prompted_before_action
+            # 本地在自己回合击杀获胜：最后一个我方回合就是斩杀回合
+            prompted = self._turn_had_prompt
+            early = self._turn_prompted_before_action
             samples = list(self._samples)
 
         log_path = getattr(power_parser, "log_file", None) or ""
@@ -366,8 +406,16 @@ def _judge_miss(
             )
         if ts.lethal and prompted_before_action:
             return None, ""
-        # 回合初确实不够，中途才成立 → 不算漏斩
+        # 回合初没算出、斩杀前一刻才算出：回放用的是同一个算法，不能拿它当标准答案。
+        # 只有用到了回合中才进手的牌（抽到/发现/生成）才算「中途才成立」；
+        # 打出的牌回合初都在手上 → 回合初就存在这条线 → 算法漏算。
         if not ts.lethal and pk and pk.lethal:
+            new_cards = getattr(rep, "new_cards_played", None)
+            if new_cards == []:
+                return (
+                    "❌ 回合初漏算（打出的牌回合初都在手上）",
+                    f"{base} | {runtime}",
+                )
             return None, ""
         if not ts.lethal and not (pk and pk.lethal):
             return (
@@ -479,3 +527,230 @@ def _load_analyze_split_file():
         return analyze_split_file
     except Exception:
         return None
+
+
+# ---------------------------------------------------------------------------
+# 手动上报（浮层「报漏」按钮）：玩家自己看出斩杀、浮层没变红时，保存
+#   1) 只含当前这一局的 Power.log（战网 ID 换成占位符），可回放；
+#   2) 解析后的现场 JSON（双方英雄/场面/手牌/法力 + 算法当时的输出）。
+# 都只写在本地 lethal_misses/ 下。
+# ---------------------------------------------------------------------------
+
+_CREATE_GAME_MARK = "GameState.DebugPrintPower() - CREATE_GAME"
+LOCAL_PLACEHOLDER = "LocalPlayer#0001"
+OPPONENT_PLACEHOLDER = "Opponent#0002"
+
+
+def trim_current_game_lines(log_path: str) -> List[str]:
+    """Power.log 中最后一局（最后一个 CREATE_GAME 起）的所有行；找不到时返回空列表。"""
+    path = Path(log_path)
+    if not log_path or not path.is_file():
+        return []
+    lines = path.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
+    start = None
+    for i in range(len(lines) - 1, -1, -1):
+        if _CREATE_GAME_MARK in lines[i]:
+            start = i
+            break
+    return lines[start:] if start is not None else []
+
+
+def anonymize_lines(lines: List[str], gs: "GameState") -> List[str]:
+    """把双方战网 ID 换成固定占位符（本地/对手各一个，替换一致，回放仍能区分玩家）。"""
+    repl: List[tuple] = []
+    for pid, name in (getattr(gs, "player_names", {}) or {}).items():
+        if not name or "UNKNOWN" in str(name).upper():
+            continue
+        placeholder = (
+            LOCAL_PLACEHOLDER if pid == gs.local_player_id else OPPONENT_PLACEHOLDER
+        )
+        repl.append((str(name), placeholder))
+        short = str(name).split("#")[0]
+        if len(short) >= 3 and short != name:
+            repl.append((short, placeholder.split("#")[0]))
+    # 先换完整 BattleTag，再换不带 # 的昵称
+    repl.sort(key=lambda kv: -len(kv[0]))
+    if not repl:
+        return list(lines)
+    out = []
+    for ln in lines:
+        for old, new in repl:
+            if old in ln:
+                ln = ln.replace(old, new)
+        out.append(ln)
+    return out
+
+
+def _entity_view(entity, *, name_fn=None) -> Dict[str, Any]:
+    if entity is None:
+        return {}
+    cid = getattr(entity, "card_id", None) or ""
+    view: Dict[str, Any] = {
+        "entity_id": getattr(entity, "entity_id", None),
+        "card_id": cid,
+        "name": name_fn(cid, cid) if (name_fn and cid) else cid,
+        "cardtype": getattr(entity, "cardtype", None),
+        "zone": getattr(entity, "zone", None),
+        "cost": getattr(entity, "cost", None),
+        "atk": getattr(entity, "atk", None),
+        "health": getattr(entity, "health", None),
+        "damage": getattr(entity, "damage", None),
+        "tags": dict(getattr(entity, "tags", {}) or {}),
+    }
+    try:
+        view["current_health"] = entity.current_health
+    except Exception:
+        pass
+    return view
+
+
+def _safe(fn, default=None):
+    try:
+        return fn()
+    except Exception as e:  # 上报不能因为某一项取值失败而整体失败
+        return default if default is not None else f"<error: {e}>"
+
+
+def build_scene_snapshot(gs: "GameState", checker=None) -> Dict[str, Any]:
+    """解析后的现场：双方英雄、场面、手牌、奥秘/牌库数，以及浮层当时显示的计算结果。"""
+    from .board_damage import card_display_name_zh
+
+    name_fn = card_display_name_zh
+    local = gs.local_player_id
+    opp = gs.opponent_player_id
+    turn = None
+    if gs.game_entity_id and gs.game_entity_id in gs.entities:
+        turn = gs.entities[gs.game_entity_id].tags.get("TURN")
+
+    def side(pid: Optional[int], *, show_hand: bool) -> Dict[str, Any]:
+        if pid is None:
+            return {}
+        hero_powers = [
+            _entity_view(e, name_fn=name_fn) for e in list(gs.entities.values())
+            if getattr(e, "cardtype", None) == "HERO_POWER"
+            and gs.is_entity_controlled_by(e, pid)
+            and (getattr(e, "zone", None) or e.tags.get("ZONE")) == "PLAY"
+        ]
+        hand = gs.get_hand(pid)
+        data: Dict[str, Any] = {
+            "player_id": pid,
+            "hero": _entity_view(gs.get_hero(pid), name_fn=name_fn),
+            "weapon": _entity_view(gs.get_weapon(pid), name_fn=name_fn),
+            "hero_powers": hero_powers,
+            "board": [_entity_view(e, name_fn=name_fn) for e in gs.get_board(pid)],
+            "hand_count": len(hand),
+            "deck_count": len(gs.get_player_entities(pid, "DECK")),
+            "secret_count": len(gs.get_player_entities(pid, "SECRET")),
+        }
+        if show_hand:
+            data["hand"] = [_entity_view(e, name_fn=name_fn) for e in hand]
+        return data
+
+    scene: Dict[str, Any] = {
+        "created_at": datetime.now().isoformat(timespec="seconds"),
+        "turn": turn,
+        "active_player_id": gs.active_player_id,
+        "local": side(local, show_hand=True),
+        "opponent": side(opp, show_hand=False),
+    }
+
+    # 手牌里可能没建模的牌（法术/武器/地标/有战吼或连击、但不在可打出列表里的）
+    if local is not None:
+        def _unmodeled() -> List[Dict[str, Any]]:
+            from .battlecry_board import hand_all_board_plays
+
+            modeled = {
+                getattr(e, "entity_id", None)
+                for e, _defn, _cost in hand_all_board_plays(gs, local, 99)
+            }
+            out = []
+            for c in gs.get_hand(local):
+                if c.entity_id in modeled:
+                    continue
+                t = c.tags
+                relevant = (
+                    c.is_spell or c.is_weapon or getattr(c, "cardtype", None) == "LOCATION"
+                    or t.get("BATTLECRY") or t.get("COMBO")
+                )
+                if relevant and not (t.get("CHARGE") or t.get("RUSH")):
+                    out.append({"entity_id": c.entity_id, "card_id": c.card_id,
+                                "name": name_fn(c.card_id or "", c.card_id or "")})
+            return out
+        scene["possibly_unmodeled_hand"] = _safe(_unmodeled, [])
+
+    if checker is not None:
+        scene["checker"] = {
+            "available_mana": _safe(lambda: checker._available_mana(local)),
+            "opponent_effective_hp": _safe(checker.get_opponent_effective_hp),
+            "overlay_face": _safe(checker.cached_overlay_face),
+            "breakdown(pure,minion,weapon,spell,hero_power)": _safe(
+                lambda: list(checker.overlay_board_breakdown())
+            ),
+            "note": _safe(checker.overlay_spell_note),
+            "face_stats(max,prob,random,top)": _safe(
+                lambda: list(checker.overlay_face_stats())
+            ),
+            "red_prompt": _safe(checker.overlay_red_prompt_ok),
+            "calc_ms": _safe(checker.overlay_calc_elapsed_ms),
+            "timed_out": _safe(lambda: bool(getattr(checker, "_lethal_timed_out", False))),
+            "combo_lines": _safe(checker.overlay_combo_display_lines),
+        }
+    return scene
+
+
+def write_manual_report(
+    gs: "GameState",
+    power_parser: "PowerLogParser",
+    checker=None,
+    *,
+    note: str = "",
+) -> Path:
+    """「报漏」按钮：写 game_*.log（仅本局、已匿名）+ scene_*.json + miss_*.json(pending)。"""
+    out_dir = miss_reports_dir()
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+
+    log_path = getattr(power_parser, "log_file", None) or ""
+    lines = anonymize_lines(trim_current_game_lines(str(log_path)), gs)
+    game_log: Optional[Path] = None
+    if lines:
+        game_log = out_dir / f"game_{stamp}.log"
+        game_log.write_text("".join(lines), encoding="utf-8")
+
+    scene = build_scene_snapshot(gs, checker)
+    scene_path = out_dir / f"scene_{stamp}.json"
+    text = json.dumps(scene, ensure_ascii=False, indent=2, default=str)
+    for pid, name in (getattr(gs, "player_names", {}) or {}).items():
+        if name and "UNKNOWN" not in str(name).upper():
+            placeholder = LOCAL_PLACEHOLDER if pid == gs.local_player_id else OPPONENT_PLACEHOLDER
+            text = text.replace(str(name), placeholder)
+    scene_path.write_text(text, encoding="utf-8")
+
+    chk = scene.get("checker", {}) if isinstance(scene.get("checker"), dict) else {}
+    verdict = "🙋 手动上报：玩家认为有斩杀，浮层未提示"
+    diagnosis = (
+        f"回合 {scene.get('turn')} | 浮层场攻 {chk.get('overlay_face')} vs 对手有效血 "
+        f"{chk.get('opponent_effective_hp')} | {chk.get('note') or ''}"
+        + (f" | 可能未建模: {[c['name'] for c in scene.get('possibly_unmodeled_hand') or []]}"
+           if scene.get("possibly_unmodeled_hand") else "")
+        + (f" | 备注: {note}" if note else "")
+    )
+    path = out_dir / f"miss_{stamp}.json"
+    payload = MissReport(
+        status="pending",
+        created_at=datetime.now().isoformat(timespec="seconds"),
+        log_path="",  # 不记录本机原始日志路径
+        runtime_prompted=bool(chk.get("red_prompt")) if chk.get("red_prompt") is True else False,
+        prompted_before_action=False,
+        local_won=False,
+        end_type="手动上报",
+        verdict=verdict,
+        note=note,
+        diagnosis=diagnosis,
+        report_path=str(path),
+        game_log=str(game_log) if game_log else "",
+        scene=str(scene_path),
+    )
+    path.write_text(json.dumps(asdict(payload), ensure_ascii=False, indent=2), encoding="utf-8")
+    _write_pending_queue(out_dir, path, verdict, diagnosis)
+    return path
+

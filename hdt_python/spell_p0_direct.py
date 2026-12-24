@@ -258,7 +258,7 @@ def _apply_swipe(taunts, fighters, *, mult, enemy_shield, spell_power=0, **_kw) 
             extra.direct_face_damage += face
         return extra
 
-    if _can_spell_hit_enemy_face(taunts) and forced_spell_target(_kw.get("card")) is None:
+    if _can_spell_hit_enemy_face(taunts) and forced_spell_target(_kw.get("card")) in (None, -1):
         ts = deepcopy(taunts)
         fs = deepcopy(fighters)
         res = SpellApplyResult(

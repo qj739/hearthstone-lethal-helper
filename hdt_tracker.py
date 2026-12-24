@@ -99,6 +99,7 @@ class HearthstoneTracker:
         self.lethal_checker: LethalChecker = None
         self.last_lethal_check = False
         self.miss_auditor = LethalMissAuditor(on_miss=self._on_lethal_miss_found)
+        self.reconciler = None  # 过程中对账（setup 后创建；HS_RECON=0 关闭）
         self._was_local_turn = False
         self._miss_banner: str | None = None
         self._overlay_dirty = True
@@ -240,6 +241,15 @@ class HearthstoneTracker:
         # 注册事件处理器
         self._setup_event_handlers()
         self.power_parser.add_callback(self._on_power_log_line)
+
+        # 过程中对账：我方每个动作结算后比对模拟与日志实际结果
+        from hdt_python.reconcile import ActionReconciler, reconcile_enabled
+        if reconcile_enabled():
+            self.reconciler = ActionReconciler(
+                self.game_state,
+                log_path_fn=lambda: getattr(self.power_parser, "log_file", "") or "",
+            )
+            self.power_parser.add_callback(self.reconciler.on_line)
 
         print("\n✅ 设置完成！（我方 PlayerID 由 DebugPrintGame / FRIENDLY_PLAYER 自动识别，无需配置）")
         return True
@@ -389,6 +399,13 @@ class HearthstoneTracker:
         )
 
     def _on_game_end(self):
+        if self.reconciler is not None:
+            try:
+                print(f"[对账] 本局：{self.reconciler.summary()}")
+                self.reconciler.flush_stats()
+                self.reconciler.stats.clear()
+            except Exception as e:
+                print(f"[对账] 统计写入失败: {e}")
         self.last_lethal_check = False
         if self.lethal_checker:
             self.lethal_checker.clear_overlay_cache()

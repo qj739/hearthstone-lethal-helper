@@ -2,6 +2,7 @@
 
 import os
 import re
+import threading
 from typing import Optional, Dict, Callable
 from dataclasses import dataclass
 from .log_watcher import LogWatcher
@@ -244,6 +245,9 @@ class GameState:
         # 斩杀计算期间的 get_board 缓存（LethalChecker 开始计算时设为 {}，结束时设回 None）。
         # 一次计算中场面不变，但 get_board 会被调用上万次、每次扫描全部实体。
         self._board_memo: Optional[Dict[int, list]] = None
+        # 只对开启缓存的线程生效：解析线程 / 对账线程在主线程算斩杀时也会读场面，
+        # 不能让它们拿到计算开始时的旧快照
+        self._board_memo_thread: Optional[int] = None
         self.entities: Dict[int, Entity] = {}
         self.game_entity_id: Optional[int] = None
         self.player_ids: Dict[int, int] = {}  # entity_id -> player_id
@@ -348,6 +352,8 @@ class GameState:
     def get_board(self, player_id: int):
         """获取场面随从（以战场槽位表为准，过滤残留实体）"""
         memo = getattr(self, "_board_memo", None)
+        if memo is not None and getattr(self, "_board_memo_thread", None) != threading.get_ident():
+            memo = None
         if memo is not None:
             hit = memo.get(player_id)
             if hit is not None:

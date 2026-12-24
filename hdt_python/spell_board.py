@@ -568,6 +568,16 @@ _SPELL_TARGET_PLAN: contextvars.ContextVar = contextvars.ContextVar(
 )
 
 
+# 指定目标为「敌方英雄」（对账：日志里 Target 是对手英雄时）
+SPELL_TARGET_FACE = -1
+
+# 序列结算中「当前这一步」的牌：很多卡的 apply 调用选目标辅助函数时没把 card 传下去
+# （火球术等），选目标函数取不到 card 时用它，指定目标方案才能对所有卡生效。
+_CURRENT_STEP_CARD: contextvars.ContextVar = contextvars.ContextVar(
+    "current_step_card", default=None,
+)
+
+
 class SpellTargetPlan:
     """一条候选线的指定目标；used 记录哪些手牌确实走了「选随从目标」。"""
 
@@ -596,7 +606,11 @@ def current_spell_target_plan() -> Optional[SpellTargetPlan]:
 def forced_spell_target(card: Optional["Entity"]) -> Optional[int]:
     """当前方案给这张牌指定的目标实体 id（无方案或未指定时为 None）。"""
     plan = _SPELL_TARGET_PLAN.get()
-    if plan is None or card is None:
+    if plan is None:
+        return None
+    if card is None:
+        card = _CURRENT_STEP_CARD.get()
+    if card is None:
         return None
     eid = getattr(card, "entity_id", None)
     if eid is None or eid not in plan.targets:
@@ -617,6 +631,8 @@ def _iter_spell_minion_target_indices(
     指定目标方案（spell_target_plan）给这张牌指定了目标时，只返回该目标（不受上述限制）。
     """
     forced = forced_spell_target(card)
+    if forced == SPELL_TARGET_FACE:
+        return []  # 指定打脸：不点任何随从
     if forced is not None:
         for i, t in enumerate(taunts):
             if (
@@ -828,7 +844,9 @@ def _apply_optimal_single_target_damage(
             _remove_dead_taunts(ts)
         return direct + project_board_face_after_spell(ts, fs, board_shield)
 
-    if _can_spell_hit_enemy_face(taunts) and forced_spell_target(_kw.get("card")) is None:
+    if _can_spell_hit_enemy_face(taunts) and forced_spell_target(_kw.get("card")) in (
+        None, SPELL_TARGET_FACE,
+    ):
         face_score = _score(True, None)
         best_score = face_score
         best_face_hit = True
@@ -3933,20 +3951,24 @@ def _apply_spell_sequence_impl(
                         _merge_spell_result(total, sb)
                     devourer_spellburst_pending = 0
 
-                res = defn.apply(
-                    taunts, fighters, mult=spell_mult, enemy_shield=enemy_shield, rng=roll,
-                    gs=gs, player_id=player_id, card=current_card,
-                    opponent_hero_hp=opponent_hero_hp,
-                    fire_spell_played_this_turn=fire_spell_played_this_turn,
-                    dragon_played=dragon_played,
-                    spell_power=spell_power,
-                    combo_active=combo_active,
-                    next_turn_preview=next_turn_preview,
-                    finale_active=finale_active,
-                    hero_damaged_this_turn=hero_damaged_this_turn,
-                    friendly_minion_died_this_turn=friendly_minion_died,
-                    spent_hand_ids=spent_hand_ids,
-                )
+                step_token = _CURRENT_STEP_CARD.set(current_card)
+                try:
+                    res = defn.apply(
+                        taunts, fighters, mult=spell_mult, enemy_shield=enemy_shield, rng=roll,
+                        gs=gs, player_id=player_id, card=current_card,
+                        opponent_hero_hp=opponent_hero_hp,
+                        fire_spell_played_this_turn=fire_spell_played_this_turn,
+                        dragon_played=dragon_played,
+                        spell_power=spell_power,
+                        combo_active=combo_active,
+                        next_turn_preview=next_turn_preview,
+                        finale_active=finale_active,
+                        hero_damaged_this_turn=hero_damaged_this_turn,
+                        friendly_minion_died_this_turn=friendly_minion_died,
+                        spent_hand_ids=spent_hand_ids,
+                    )
+                finally:
+                    _CURRENT_STEP_CARD.reset(step_token)
                 res = _coerce_spell_apply_result(res)
                 _merge_step_result(total, res, defn, current_card)
                 if res.broke_enemy_hero_shield:

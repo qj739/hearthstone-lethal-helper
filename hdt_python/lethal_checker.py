@@ -1,6 +1,7 @@
 # lethal_checker.py - 斩杀检测器
 
 import random
+import threading
 import time
 from copy import deepcopy
 from dataclasses import dataclass, field
@@ -249,6 +250,7 @@ class LethalChecker:
             self._overlay_best_target_plan = None
             self._branch_pick_cache = {}
             self.game_state._board_memo = {}
+            self.game_state._board_memo_thread = threading.get_ident()
         self._lethal_budget_depth += 1
 
     def _end_lethal_budget(self) -> None:
@@ -256,6 +258,7 @@ class LethalChecker:
         if self._lethal_budget_depth == 0:
             self._lethal_deadline = None
             self.game_state._board_memo = None
+            self.game_state._board_memo_thread = None
 
     def _lethal_budget_expired(self) -> bool:
         if self._lethal_timed_out:

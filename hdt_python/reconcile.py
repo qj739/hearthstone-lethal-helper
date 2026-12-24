@@ -1,0 +1,557 @@
+# reconcile.py — 过程中对账：我方每个动作结算后，对比「模拟器预测」与「日志实际结果」
+#
+# 思路：日志里记录了每张牌实际造成了什么。在动作开始（最外层 BLOCK_START）时用模拟器
+# 预测结果，在动作结束（对应的 BLOCK_END）时读取实际场面，两者不一致就说明这张牌的
+# 模拟（或场面解析）有误——不必等到漏斩才发现。
+#
+# 对账范围（只比较模拟器能确定预测的部分）：
+#   - 敌方英雄：掉血量（含护甲）
+#   - 动作前已在场的敌方随从：逐个比较血量 / 是否死亡
+#   - 动作前已在场的我方随从：攻击力总和、血量总和（加攻目标可能与玩家所选不同，只比总量）
+#   - 新召唤的我方随从：数量、攻击力总和（不含打出的随从本体）
+#   - 攻击动作：攻击方随从剩余血量
+# 亡语在动作之后单独的 DEATHS 块里结算，不在这里比较。
+#
+# 跳过（只计数、不报错）：未建模的牌、随机效果、触发了对手奥秘、模拟器没按日志目标结算等。
+from __future__ import annotations
+
+import json
+import os
+import re
+from collections import Counter
+from copy import deepcopy
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional
+
+from .spell_board import (
+    SPELL_TARGET_FACE,
+    SpellTargetPlan,
+    apply_spell_sequence_with_meta,
+    spell_effect_multiplier,
+    spell_target_plan,
+)
+
+_GS_PREFIX = "GameState.DebugPrintPower() -"
+_BLOCK_TYPE_RE = re.compile(r"BLOCK_START BlockType=(\w+)")
+_BLOCK_ENTITY_RE = re.compile(
+    r"BlockType=\w+ Entity=\[[^\]]*?\bid=(\d+)[^\]]*?\bzone=(\w+)[^\]]*?"
+    r"\bcardId=(\S*)[^\]]*?\bplayer=(\d+)\]"
+)
+_TARGET_ID_RE = re.compile(r"Target=\[[^\]]*?\bid=(\d+)")
+
+# 本模块写出的报告：lethal_misses/recon/
+_RECON_DIR = "recon"
+
+
+def reconcile_enabled() -> bool:
+    """环境变量 HS_RECON=0 可关闭过程中对账。"""
+    return os.environ.get("HS_RECON", "1").strip() not in ("0", "false", "off")
+
+
+class ActionReconciler:
+    """逐行接收 Power.log 原始行（解析器处理之后），对我方动作做预测 / 实际对账。"""
+
+    def __init__(
+        self,
+        game_state,
+        *,
+        report_dir: Optional[Path] = None,
+        log_path_fn: Optional[Callable[[], str]] = None,
+        on_mismatch: Optional[Callable[[Dict[str, Any], Path], None]] = None,
+        write_reports: bool = True,
+    ) -> None:
+        from .lethal_checker import LethalChecker
+
+        self.gs = game_state
+        # 独立的 checker：不与主线程斩杀计算共享缓存 / 预算
+        self.checker = LethalChecker(game_state)
+        self._report_dir = report_dir
+        self._log_path_fn = log_path_fn
+        self._on_mismatch = on_mismatch
+        self._write_reports = write_reports
+        self.depth = 0
+        self.pending: Optional[Dict[str, Any]] = None
+        self.stats: Counter = Counter()
+        self.per_card: Dict[str, Counter] = {}
+        self.mismatches: List[Dict[str, Any]] = []
+        self._game_lines: List[str] = []
+        self._game_stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        self._seq = 0
+        self._actor_eid: Optional[int] = None
+
+    # ------------------------------------------------------------------ 输入
+    def reset_game(self) -> None:
+        self.depth = 0
+        self.pending = None
+        self._game_lines = []
+        self._game_stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+
+    def on_line(self, raw: str) -> None:
+        if not raw:
+            return
+        if _GS_PREFIX in raw and "CREATE_GAME" in raw.split(_GS_PREFIX, 1)[1][:40]:
+            self.reset_game()
+        self._game_lines.append(raw if raw.endswith("\n") else raw + "\n")
+        if _GS_PREFIX not in raw:
+            return
+        body = raw.split(_GS_PREFIX, 1)[1].strip()
+        if body.startswith("BLOCK_START"):
+            self.depth += 1
+            if self.depth == 1:
+                self._safe(self._begin, body)
+            elif self.pending is not None:
+                self._note_nested_block(body)
+            return
+        if body.startswith("BLOCK_END"):
+            if self.depth > 0:
+                self.depth -= 1
+            if self.depth == 0 and self.pending is not None:
+                pending, self.pending = self.pending, None
+                self._safe(self._finish, pending)
+
+    def _safe(self, fn, arg) -> None:
+        try:
+            fn(arg)
+        except Exception as e:  # 对账失败不能影响主程序
+            self.stats["skip:error"] += 1
+            self.pending = None
+            if os.environ.get("HS_RECON_DEBUG"):
+                raise
+            print(f"[对账] 跳过（内部错误）: {e}")
+
+    # ------------------------------------------------------------ 动作开始
+    def _begin(self, body: str) -> None:
+        gs = self.gs
+        local, opp = gs.local_player_id, gs.opponent_player_id
+        if local is None or opp is None:
+            return
+        tm = _BLOCK_TYPE_RE.search(body)
+        btype = tm.group(1) if tm else ""
+        if btype not in ("PLAY", "ATTACK"):
+            return
+        em = _BLOCK_ENTITY_RE.search(body)
+        if not em:
+            return
+        actor_eid, _zone, card_id, player = int(em.group(1)), em.group(2), em.group(3), int(em.group(4))
+        if player != local:
+            return
+        tgt = _TARGET_ID_RE.search(body)
+        target_eid = int(tgt.group(1)) if tgt else None
+
+        self.stats["actions"] += 1
+        before = self._observe(set_ids=None)
+        pending: Dict[str, Any] = {
+            "kind": btype,
+            "actor_eid": actor_eid,
+            "card_id": card_id or (gs.get_entity(actor_eid).card_id or ""),
+            "target_eid": target_eid,
+            "turn": self._turn(),
+            "line": body,
+            "before": before,
+            "secret_triggered": False,
+            "other_triggers": [],
+        }
+        if btype == "PLAY":
+            pred = self._predict_play(pending)
+        else:
+            pred = self._predict_attack(pending)
+        if isinstance(pred, str):
+            self._skip(pending, pred)
+            return
+        pending["pred"] = pred
+        self.pending = pending
+
+    def _note_nested_block(self, body: str) -> None:
+        pending = self.pending
+        em = _BLOCK_ENTITY_RE.search(body)
+        if not em or pending is None:
+            return
+        eid, zone, cid, player = int(em.group(1)), em.group(2), em.group(3), int(em.group(4))
+        if "BlockType=TRIGGER" in body and zone == "SECRET" and player != self.gs.local_player_id:
+            pending["secret_triggered"] = True
+        elif eid != pending["actor_eid"] and cid and cid not in pending["other_triggers"]:
+            pending["other_triggers"].append(cid)
+
+    # ------------------------------------------------------------ 预测
+    def _sim_inputs(self):
+        gs, ck = self.gs, self.checker
+        local = gs.local_player_id
+        fighters = ck._build_fighters(gs.get_overlay_board(local), local)
+        enemy = ck._build_enemy_minion_states(local)
+        opp_hero = gs.get_hero(gs.opponent_player_id)
+        shield = bool(opp_hero and int(opp_hero.tags.get("DIVINE_SHIELD", 0) or 0) == 1)
+        return fighters, enemy, shield
+
+    def _predict_play(self, pending: Dict[str, Any]):
+        from .battlecry_board import hand_all_board_plays
+        from .hero_power_board import usable_hero_power
+
+        gs = self.gs
+        local, opp = gs.local_player_id, gs.opponent_player_id
+        actor = gs.get_entity(pending["actor_eid"])
+        defn = cost = None
+        if getattr(actor, "cardtype", None) == "HERO_POWER":
+            row = usable_hero_power(gs, local, 10**6)
+            if row is not None and getattr(row[0], "entity_id", None) == actor.entity_id:
+                _ent, defn, cost = row
+        else:
+            for ent, d, c in hand_all_board_plays(gs, local, 10**6):
+                if getattr(ent, "entity_id", None) == actor.entity_id:
+                    defn, cost = d, c
+                    break
+        if defn is None:
+            t = getattr(actor, "tags", {}) or {}
+            if getattr(actor, "is_minion", False) and not any(
+                t.get(k) for k in ("BATTLECRY", "COMBO", "CHARGE", "RUSH")
+            ):
+                return "minion_no_effect"  # 白板/无出场效果随从：没有需要模拟的
+            return "unmodeled"
+        if getattr(defn, "uses_random", False):
+            return "random"
+
+        target = pending["target_eid"]
+        plan: Optional[SpellTargetPlan] = None
+        enemy_target = False
+        if target:
+            opp_hero = gs.get_hero(opp)
+            tent = gs.get_entity(target)
+            if opp_hero is not None and target == opp_hero.entity_id:
+                plan, enemy_target = SpellTargetPlan({actor.entity_id: SPELL_TARGET_FACE}), True
+            elif gs.is_entity_controlled_by(tent, opp):
+                plan, enemy_target = SpellTargetPlan({actor.entity_id: target}), True
+
+        fighters, enemy, shield = self._sim_inputs()
+        with spell_target_plan(plan):
+            res, _hp, _mana = apply_spell_sequence_with_meta(
+                enemy, fighters, [(defn, cost, actor)],
+                spell_mult=spell_effect_multiplier(gs, local), enemy_shield=shield,
+                gs=gs, player_id=local, hero_hp=None, mana_budget=None,
+            )
+        if enemy_target and plan is not None and actor.entity_id not in plan.used:
+            return "target_not_forced"  # 这张牌的选目标逻辑还不支持指定目标，结果不可比
+        face = int(res.direct_face_damage or 0) + int(res.battlecry_face_damage or 0)
+        return self._prediction_from_sim(pending, fighters, enemy, face, body_card_id=actor.card_id)
+
+    def _predict_attack(self, pending: Dict[str, Any]):
+        gs, ck = self.gs, self.checker
+        local, opp = gs.local_player_id, gs.opponent_player_id
+        my_hero = gs.get_hero(local)
+        opp_hero = gs.get_hero(opp)
+        fighters, enemy, shield = self._sim_inputs()
+        aid = pending["actor_eid"]
+        if my_hero is not None and aid == my_hero.entity_id:
+            attacker = next((f for f in fighters if f.get("kind") in ("hero", "weapon")), None)
+        else:
+            attacker = next(
+                (f for f in fighters if f.get("kind") == "minion" and f.get("entity_id") == aid),
+                None,
+            )
+        if attacker is None:
+            return "attacker_not_modeled"
+        if attacker.get("ogre_misdirect"):
+            return "random"
+        target = pending["target_eid"]
+        face = 0
+        if opp_hero is not None and target == opp_hero.entity_id:
+            one = deepcopy(attacker)
+            one["attacks_left"] = 1
+            face = ck._fighters_face_damage([one], shield)
+            attacker["attacks_left"] = max(0, int(attacker.get("attacks_left", 1) or 1) - 1)
+        else:
+            tgt = next((t for t in enemy if t.get("entity_id") == target), None)
+            if tgt is None:
+                return "target_not_modeled"
+            ck._apply_single_attack(attacker, tgt, enemy_board=enemy, fighters=fighters)
+            from .deathrattle import remove_dead_taunts
+            remove_dead_taunts(enemy)
+        pred = self._prediction_from_sim(pending, fighters, enemy, face, body_card_id=None)
+        if attacker.get("kind") == "minion":
+            pred["attacker_health"] = max(0, int(attacker.get("health", 0) or 0))
+        return pred
+
+    def _prediction_from_sim(
+        self, pending, fighters, enemy, face: int, *, body_card_id: Optional[str],
+    ) -> Dict[str, Any]:
+        before = pending["before"]
+        enemy_hp = {}
+        alive = {t.get("entity_id"): t for t in enemy if t.get("entity_id") is not None}
+        for eid in before["enemy"]:
+            t = alive.get(int(eid))
+            enemy_hp[eid] = max(0, int(t.get("health", 0) or 0)) if t is not None else 0
+        before_ids = {int(k) for k in before["friendly"]}
+        atk_sum = hp_sum = 0
+        new_cnt = new_atk = 0
+        for f in fighters:
+            if f.get("kind") != "minion" or int(f.get("health", 0) or 0) <= 0:
+                continue
+            eid = f.get("entity_id")
+            if eid is not None and int(eid) in before_ids:
+                atk_sum += int(f.get("atk", 0) or 0)
+                hp_sum += int(f.get("health", 0) or 0)
+            elif not (body_card_id and f.get("card_id") == body_card_id):
+                new_cnt += 1
+                new_atk += int(f.get("atk", 0) or 0)
+        return {
+            "enemy_hero_damage": int(face),
+            "enemy_minion_health": enemy_hp,
+            "friendly_atk_sum": atk_sum,
+            "friendly_health_sum": hp_sum,
+            "new_friendly_count": new_cnt,
+            "new_friendly_atk_sum": new_atk,
+        }
+
+    # ------------------------------------------------------------ 实际
+    def _observe(self, set_ids: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        """读当前场面。set_ids=None 时记录「动作前」；否则按动作前的实体集合读「动作后」。"""
+        from .board_damage import _std_attack
+
+        gs = self.gs
+        local, opp = gs.local_player_id, gs.opponent_player_id
+        opp_hero = gs.get_hero(opp)
+        opp_eff = 0
+        if opp_hero is not None:
+            opp_eff = int(opp_hero.current_health) + int(opp_hero.tags.get("ARMOR", 0) or 0)
+        if set_ids is None:
+            fighters_ids = {
+                f.get("entity_id") for f in
+                self.checker._build_fighters(gs.get_overlay_board(local), local)
+                if f.get("kind") == "minion" and f.get("entity_id") is not None
+            }
+            return {
+                "opp_hero_eff_hp": opp_eff,
+                "enemy": {
+                    str(e.entity_id): {"card_id": e.card_id, "atk": _std_attack(e, gs),
+                                       "health": int(e.current_health)}
+                    for e in gs.get_board(opp)
+                },
+                "friendly": {
+                    str(e.entity_id): {"card_id": e.card_id, "atk": _std_attack(e, gs),
+                                       "health": int(e.current_health)}
+                    for e in gs.get_board(local) if e.entity_id in fighters_ids
+                },
+                "board_ids": [e.entity_id for e in gs.get_board(local)],
+            }
+
+        def hp(eid: str) -> int:
+            ent = gs.entities.get(int(eid))
+            if ent is None or (ent.zone or ent.tags.get("ZONE")) != "PLAY":
+                return 0
+            return max(0, int(ent.current_health))
+
+        atk_sum = hp_sum = 0
+        for eid in set_ids["friendly"]:
+            ent = gs.entities.get(int(eid))
+            if ent is None or hp(eid) <= 0:
+                continue
+            atk_sum += _std_attack(ent, gs)
+            hp_sum += hp(eid)
+        before_board = set(set_ids["board_ids"])
+        new = [
+            e for e in gs.get_board(local)
+            if e.entity_id not in before_board and e.entity_id != self._actor_eid
+            and int(e.current_health) > 0
+        ]
+        return {
+            "enemy_hero_damage": set_ids["opp_hero_eff_hp"] - opp_eff,
+            "enemy_minion_health": {eid: hp(eid) for eid in set_ids["enemy"]},
+            "friendly_atk_sum": atk_sum,
+            "friendly_health_sum": hp_sum,
+            "new_friendly_count": len(new),
+            "new_friendly_atk_sum": sum(_std_attack(e, gs) for e in new),
+        }
+
+    # ------------------------------------------------------------ 动作结束
+    def _finish(self, pending: Dict[str, Any]) -> None:
+        if pending["secret_triggered"]:
+            self._skip(pending, "secret")
+            return
+        self._actor_eid = pending["actor_eid"]
+        actual = self._observe(pending["before"])
+        if pending["kind"] == "ATTACK" and "attacker_health" in pending["pred"]:
+            ent = self.gs.entities.get(pending["actor_eid"])
+            alive = ent is not None and (ent.zone or ent.tags.get("ZONE")) == "PLAY"
+            actual["attacker_health"] = max(0, int(ent.current_health)) if alive else 0
+        diffs = self._diff(pending, pending["pred"], actual)
+        counter = self._card_counter(pending["card_id"])
+        counter["checked"] += 1
+        self.stats["checked"] += 1
+        if not diffs:
+            self.stats["matched"] += 1
+            return
+        counter["mismatched"] += 1
+        self.stats["mismatched"] += 1
+        self._report(pending, actual, diffs)
+
+    def _diff(self, pending, pred, actual) -> List[Dict[str, Any]]:
+        from .board_damage import card_display_name_zh
+
+        out: List[Dict[str, Any]] = []
+        labels = {
+            "enemy_hero_damage": "敌方英雄掉血",
+            "friendly_atk_sum": "我方原有随从攻击力总和",
+            "friendly_health_sum": "我方原有随从血量总和",
+            "new_friendly_count": "新召唤的我方随从数量",
+            "new_friendly_atk_sum": "新召唤的我方随从攻击力总和",
+            "attacker_health": "攻击方剩余血量",
+        }
+        for key, label in labels.items():
+            if key in pred and key in actual and pred[key] != actual[key]:
+                out.append({"field": key, "label": label,
+                            "predicted": pred[key], "actual": actual[key]})
+        before_enemy = pending["before"]["enemy"]
+        for eid, p_hp in pred["enemy_minion_health"].items():
+            a_hp = actual["enemy_minion_health"].get(eid)
+            if a_hp is not None and p_hp != a_hp:
+                info = before_enemy.get(eid, {})
+                cid = info.get("card_id") or ""
+                out.append({
+                    "field": "enemy_minion_health", "entity_id": int(eid), "card_id": cid,
+                    "label": f"敌方 {card_display_name_zh(cid, cid)}"
+                             f"({info.get('atk')}/{info.get('health')}) 血量",
+                    "predicted": p_hp, "actual": a_hp,
+                })
+        return out
+
+    # ------------------------------------------------------------ 报告
+    def _skip(self, pending: Dict[str, Any], reason: str) -> None:
+        self.stats[f"skip:{reason}"] += 1
+        self._card_counter(pending.get("card_id") or "")[f"skip:{reason}"] += 1
+
+    def _card_counter(self, card_id: str) -> Counter:
+        return self.per_card.setdefault(card_id or "?", Counter())
+
+    def _turn(self):
+        gs = self.gs
+        if gs.game_entity_id and gs.game_entity_id in gs.entities:
+            return gs.entities[gs.game_entity_id].tags.get("TURN")
+        return None
+
+    def report_dir(self) -> Path:
+        if self._report_dir is not None:
+            d = Path(self._report_dir)
+        else:
+            from .lethal_miss_audit import miss_reports_dir
+            d = miss_reports_dir() / _RECON_DIR
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    def _save_game_log(self, out_dir: Path) -> Optional[Path]:
+        """保存本局（已匿名）日志，供回放复现；同一局多次不一致只覆盖同一个文件。"""
+        from .lethal_miss_audit import anonymize_lines, trim_current_game_lines
+
+        lines = self._game_lines
+        if not lines or "CREATE_GAME" not in lines[0]:
+            path = self._log_path_fn() if self._log_path_fn else ""
+            lines = trim_current_game_lines(str(path)) if path else []
+        if not lines:
+            return None
+        p = out_dir / f"recon_game_{self._game_stamp}.log"
+        p.write_text("".join(anonymize_lines(lines, self.gs)), encoding="utf-8")
+        return p
+
+    def _report(self, pending, actual, diffs) -> None:
+        from .board_damage import card_display_name_zh
+
+        cid = pending["card_id"]
+        name = card_display_name_zh(cid, cid)
+        record = {
+            "status": "pending",
+            "source": "对账",
+            "created_at": datetime.now().isoformat(timespec="seconds"),
+            "turn": pending["turn"],
+            "kind": pending["kind"],
+            "card_id": cid,
+            "card_name": name,
+            "actor_entity_id": pending["actor_eid"],
+            "target_entity_id": pending["target_eid"],
+            "diffs": diffs,
+            "other_triggers": pending["other_triggers"],
+            "predicted": pending["pred"],
+            "actual": actual,
+            "before": pending["before"],
+            "block_line": pending["line"],
+            "signature": self._signature(pending, diffs),
+        }
+        self.mismatches.append(record)
+        summary = "；".join(
+            f"{d['label']} 模拟 {d['predicted']} ≠ 实际 {d['actual']}" for d in diffs[:3]
+        )
+        hint = f"（同块还触发了: {', '.join(pending['other_triggers'][:3])}）" if pending["other_triggers"] else ""
+        print(f"[对账] ❗ 第{pending['turn']}回合 {name}: {summary}{hint}")
+        if not self._write_reports:
+            return
+        out_dir = self.report_dir()
+        self._seq += 1
+        game_log = self._save_game_log(out_dir)
+        record["game_log"] = str(game_log) if game_log else ""
+        path = out_dir / f"recon_{self._game_stamp}_{self._seq:03d}.json"
+        text = json.dumps(record, ensure_ascii=False, indent=2, default=str)
+        path.write_text(self._anonymize_text(text), encoding="utf-8")
+        self._update_index(out_dir, record, path)
+        if self._on_mismatch is not None:
+            try:
+                self._on_mismatch(record, path)
+            except Exception:
+                pass
+
+    def _anonymize_text(self, text: str) -> str:
+        from .lethal_miss_audit import LOCAL_PLACEHOLDER, OPPONENT_PLACEHOLDER
+
+        for pid, name in (getattr(self.gs, "player_names", {}) or {}).items():
+            if name and "UNKNOWN" not in str(name).upper():
+                text = text.replace(
+                    str(name),
+                    LOCAL_PLACEHOLDER if pid == self.gs.local_player_id else OPPONENT_PLACEHOLDER,
+                )
+        return text
+
+    @staticmethod
+    def _signature(pending, diffs) -> str:
+        fields = sorted({d["field"] for d in diffs})
+        return f"{pending['kind']}|{pending['card_id']}|{','.join(fields)}"
+
+    def _update_index(self, out_dir: Path, record: Dict[str, Any], path: Path) -> None:
+        """按「动作类型 | 卡牌 | 不一致字段」去重计数，便于按出现次数排优先级。"""
+        idx_path = out_dir / "recon_index.json"
+        try:
+            index = json.loads(idx_path.read_text(encoding="utf-8")) if idx_path.is_file() else {}
+        except (OSError, ValueError):
+            index = {}
+        sig = record["signature"]
+        row = index.get(sig) or {
+            "card_id": record["card_id"], "card_name": record["card_name"],
+            "kind": record["kind"], "fields": sorted({d["field"] for d in record["diffs"]}),
+            "count": 0, "first_report": path.name, "status": "pending",
+        }
+        row["count"] += 1
+        row["last_report"] = path.name
+        row["last_seen"] = record["created_at"]
+        index[sig] = row
+        idx_path.write_text(json.dumps(index, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    def flush_stats(self) -> Optional[Path]:
+        """把本次累计的逐卡统计并入 recon_stats.json（checked / mismatched / skip:*）。"""
+        if not self._write_reports or not self.per_card:
+            return None
+        out_dir = self.report_dir()
+        path = out_dir / "recon_stats.json"
+        try:
+            data = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+        except (OSError, ValueError):
+            data = {}
+        for cid, counter in self.per_card.items():
+            row = Counter(data.get(cid, {}))
+            row.update(counter)
+            data[cid] = dict(row)
+        path.write_text(json.dumps(data, ensure_ascii=False, indent=1, sort_keys=True), encoding="utf-8")
+        self.per_card = {}
+        return path
+
+    def summary(self) -> str:
+        s = self.stats
+        skips = {k[5:]: v for k, v in s.items() if k.startswith("skip:")}
+        return (
+            f"我方动作 {s['actions']}，已对账 {s['checked']}（一致 {s['matched']}，"
+            f"不一致 {s['mismatched']}），跳过 {dict(skips)}"
+        )

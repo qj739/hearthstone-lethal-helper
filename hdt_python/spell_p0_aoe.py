@@ -160,7 +160,7 @@ def _apply_dunk_tank(taunts, fighters, *, mult, enemy_shield, spell_power=0, car
         score = res.direct_face_damage + project_board_face_after_spell(ts, fs, enemy_shield)
         return res, score
 
-    if _can_spell_hit_enemy_face(taunts) and forced_spell_target(card) is None:
+    if _can_spell_hit_enemy_face(taunts) and forced_spell_target(card) in (None, -1):
         ts = deepcopy(taunts)
         fs = deepcopy(fighters)
         res = _apply_direct_face(primary, enemy_shield)

@@ -672,7 +672,9 @@ class PowerLogParser(LogWatcher):
         })
         # PowerTaskList 是动画侧滞后重放，常把 GameState 已结算的血量/护甲盖回中间态
         self._from_power_tasklist = False
-        self._TASKLIST_SKIP_TAGS = frozenset({"DAMAGE", "ARMOR"})
+        # 动画没播完时，PowerTaskList 会把已过时的值写回（例：库区守卫已进坟场、亡语使随从变成 5/7，
+        # 之后 PowerTaskList 又写回「库区守卫 ZONE=PLAY」「随从 3/5」）。这些标签只认 GameState。
+        self._TASKLIST_SKIP_TAGS = frozenset({"DAMAGE", "ARMOR", "ZONE", "ATK", "HEALTH"})
         self.lines_processed = 0
         self._last_create_game_line = -100000
         self._game_end_emitted = False

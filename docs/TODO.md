@@ -224,7 +224,7 @@ fallback_mana = Σ 已打出牌的 cost（该牌对敌我场攻无贡献时）
 | 2026-05-29 | 碉堡中士 `AV_126` 加入战吼穿插列表 |
 | — | 法术 P0 127 张、战吼 P0 63 张全部注册 |
 
-## 待定：PowerTaskList 滞后重放把场面盖回旧值（2026-12-25 对账发现）
+## 已修复：PowerTaskList 滞后重放把场面盖回旧值（2026-12-25 对账发现）
 
 解析器同时处理 GameState（实时）和 PowerTaskList（动画侧滞后重放）两路日志。动画没播完时，
 PowerTaskList 会把**已经过时**的值重新写回：例如库区守卫已被消灭（GameState 写 ZONE=GRAVEYARD）、
@@ -232,5 +232,5 @@ PowerTaskList 会把**已经过时**的值重新写回：例如库区守卫已�
 
 - 影响：玩家操作比动画快时，回合中间的场面和斩杀计算会暂时落后一个动作，动画播完后自动恢复。
   回合开始时的斩杀判断不受影响（动画已播完）。
-- 现状：DAMAGE / ARMOR 和残骸（CORPSES / CORPSES_SPENT_THIS_GAME）已只认 GameState。
-- 待评估：其他标签（ZONE、ATK、HEALTH 等）是否也只认 GameState。改动面大，需要用更多实战日志验证。
+- 修复：DAMAGE / ARMOR / ZONE / ATK / HEALTH 和残骸（CORPSES / CORPSES_SPENT_THIS_GAME）只认 GameState。
+  17 局日志对账：我方动作不一致 1 → 0。只用 17 局验证过，后续实战若出现场面异常（随从该在不在、攻血不对），优先查这里。

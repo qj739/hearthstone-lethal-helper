@@ -922,6 +922,8 @@ def _ensure_board_modules_loaded() -> None:
     most_wanted_p0.register_most_wanted()
     from . import black_empire_p0  # noqa: F401
     black_empire_p0.register_black_empire()
+    from . import arena_gap_2026_12  # noqa: F401
+    arena_gap_2026_12.register_arena_gap_2026_12()
 
 
 def register_arena_season_gap() -> List[Tuple[str, str, str, str]]:

@@ -14,7 +14,9 @@ from hdt_python.spell_board import get_board_spell_def
 
 def test_ex1_173_registered():
     assert get_board_spell_def("EX1_173") is not None
-    assert get_board_spell_def("CS2_009") is None
+    # CS2_009 是野性印记（曾被误登记成星火术）：可以注册，但不能是星火术
+    mark = get_board_spell_def("CS2_009")
+    assert mark is None or mark.apply is not get_board_spell_def("EX1_173").apply
 
 
 def test_starfire_spell_breakdown_not_minion():

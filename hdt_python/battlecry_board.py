@@ -129,10 +129,10 @@ def is_assembled_minion(card) -> bool:
     例：组装出的「库区守卫」实际战吼是给手牌随从加属性，并不会使相邻随从 +2/+2。
     组装技能无法从卡牌数据得知，斩杀侧不按卡面模拟，避免误报。
     """
+    # 只认 ASSEMBLED_MINION：CRAFTABLE_OUTPUT_POWER 也出现在正常牌上（滑行者巨怪「选择克苏恩技能」
+    # 就带它），不能据此判断为组装随从
     tags = getattr(card, "tags", None) or {}
-    return int(tags.get("ASSEMBLED_MINION", 0) or 0) == 1 or int(
-        tags.get("CRAFTABLE_OUTPUT_POWER", 0) or 0
-    ) == 1
+    return int(tags.get("ASSEMBLED_MINION", 0) or 0) == 1
 
 
 def hand_battlecry_minions(

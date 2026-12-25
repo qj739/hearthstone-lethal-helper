@@ -1,0 +1,207 @@
+#!/usr/bin/env python3
+"""2026-12 竞技场卡池缺口接入：每类效果挑代表卡做斩杀端到端测试。"""
+import contextlib
+import io
+import random
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import hdt_python.spell_board  # noqa: E402,F401
+from hdt_python.arena_season_bulk import register_arena_season_gap  # noqa: E402
+from hdt_python.lethal_checker import LethalChecker  # noqa: E402
+from hdt_python.power_parser import GameState  # noqa: E402
+from test_spell_board import _hand_minion, _hand_spell, _hero, _minion  # noqa: E402
+
+with contextlib.redirect_stdout(io.StringIO()):
+    register_arena_season_gap()
+
+
+def _gs(opp_hp: int, *, mana: int = 10) -> GameState:
+    gs = GameState()
+    gs.local_player_id = 1
+    gs.opponent_player_id = 2
+    gs.active_player_id = 1
+    gs.in_game = True
+    _hero(gs, 1, 1, mana=mana)
+    _hero(gs, 2, 2)
+    gs.get_entity(2).damage = 30 - opp_hp
+    return gs
+
+
+def _ready(gs, eid, atk, hp, **kw):
+    m = _minion(gs, eid, 1, atk, hp, card_id=kw.pop("card_id", f"M{eid}"), **kw)
+    m.tags["NUM_TURNS_IN_PLAY"] = 1
+    return m
+
+
+def _hand_weapon(gs, eid, card_id, atk, dur, cost):
+    w = gs.get_entity(eid)
+    w.cardtype = "WEAPON"
+    w.controller = 1
+    w.zone = "HAND"
+    w.card_id = card_id
+    w.atk = atk
+    w.health = dur
+    w.cost = cost
+    w.tags.update({"ZONE": "HAND", "ATK": atk, "DURABILITY": dur, "HEALTH": dur, "COST": cost})
+    return w
+
+
+def _lethal(gs):
+    lc = LethalChecker(gs)
+    face = lc.overlay_board_face_damage()
+    _max, prob, _rnd, _top = lc.overlay_face_stats()
+    return face, prob
+
+
+def test_shipwreck_face_3():
+    gs = _gs(3, mana=2)
+    _hand_spell(gs, 30, 1, "TTN_454", 2)
+    face, prob = _lethal(gs)
+    assert face >= 3 and prob >= 0.95, (face, prob)
+
+
+def test_acupuncture_hits_enemy_hero():
+    gs = _gs(4, mana=1)
+    _hand_spell(gs, 30, 1, "VAC_419", 1)
+    face, prob = _lethal(gs)
+    assert face >= 4 and prob >= 0.95, (face, prob)
+
+
+def test_prismatic_beam_cost_reduced_by_enemy_minions():
+    gs = _gs(3, mana=4)
+    for i in range(3):
+        _minion(gs, 20 + i, 2, 1, 5, card_id=f"E{i}")
+    card = _hand_spell(gs, 30, 1, "WW_336", 4)
+    card.tags["COST"] = 4  # 日志里手牌 COST 已是减费后的值
+    face, prob = _lethal(gs)
+    assert face >= 3 and prob >= 0.95, (face, prob)
+    from hdt_python.arena_gap_2026_12 import _prismatic_beam_cost
+
+    assert _prismatic_beam_cost(gs, 1) == 4  # 读不到手牌费用时的回退：7 - 3
+
+
+def test_calm_destroys_low_attack_taunt():
+    gs = _gs(5, mana=4)
+    _ready(gs, 10, 5, 5)
+    _minion(gs, 20, 2, 2, 8, taunt=True, card_id="T28")
+    _hand_spell(gs, 30, 1, "TTN_483", 4)
+    face, prob = _lethal(gs)
+    assert face >= 5 and prob >= 0.95, (face, prob)
+
+
+def test_cleave_darkness_chain():
+    from hdt_python.arena_gap_2026_12 import _apply_cleave_darkness
+
+    t = [
+        {"entity_id": 1, "kind": "minion", "shield": False, "atk": 1, "health": 9, "zone_pos": 1},
+        {"entity_id": 2, "kind": "minion", "shield": False, "atk": 1, "health": 5, "zone_pos": 2, "taunt": True},
+        {"entity_id": 3, "kind": "minion", "shield": False, "atk": 1, "health": 9, "zone_pos": 3},
+        {"entity_id": 4, "kind": "minion", "shield": False, "atk": 1, "health": 9, "zone_pos": 4},
+    ]
+    f = [{"kind": "minion", "entity_id": 10, "atk": 3, "health": 3, "attacks_left": 1, "can_face": True,
+          "shield": False}]
+    _apply_cleave_darkness(t, f, mult=1, enemy_shield=False)
+    hp = {u["entity_id"]: u["health"] for u in t}
+    # 中心选嘲讽 2：5 伤打死，左 1 受 4，右 3 受 4、右 4 受 3
+    assert 2 not in hp or hp[2] <= 0
+    assert hp[1] == 5 and hp[3] == 5 and hp[4] == 6, hp
+
+
+def test_night_of_ghouls_all_hit_face_on_empty_board():
+    from hdt_python.arena_gap_2026_12 import _apply_night_of_ghouls
+
+    f = []
+    res = _apply_night_of_ghouls([], f, mult=1, enemy_shield=False, rng=random.Random(1))
+    assert res.direct_face_damage == 5
+    assert len(f) == 5 and all(u["attacks_left"] == 0 for u in f)
+
+
+def test_night_of_ghouls_lethal():
+    gs = _gs(5, mana=4)
+    _hand_spell(gs, 30, 1, "VAC_445", 4)
+    face, prob = _lethal(gs)
+    assert face >= 5 and prob >= 0.95, (face, prob)
+
+
+def test_rush_minion_clears_taunt():
+    gs = _gs(5, mana=5)
+    _ready(gs, 10, 5, 5)
+    _minion(gs, 20, 2, 1, 5, taunt=True, card_id="T15")
+    _hand_minion(gs, 30, 1, 5, 6, 5, card_id="WW_002", rush=True)
+    face, prob = _lethal(gs)
+    assert face >= 5 and prob >= 0.95, (face, prob)
+
+
+def test_weapon_from_hand():
+    gs = _gs(4, mana=4)
+    _hand_weapon(gs, 30, "TTN_725", 4, 2, 4)
+    face, prob = _lethal(gs)
+    assert face >= 4 and prob >= 0.95, (face, prob)
+
+
+def test_demonic_form_buff():
+    gs = _gs(6, mana=1)
+    _ready(gs, 10, 3, 3)
+    _hand_spell(gs, 30, 1, "TTN_486", 1)
+    face, prob = _lethal(gs)
+    assert face >= 6 and prob >= 0.95, (face, prob)
+
+
+def test_thirsty_drifter_needs_powered_up():
+    gs = _gs(3, mana=2)
+    card = _hand_minion(gs, 30, 1, 2, 2, 2, card_id="WW_407")
+    card.tags["BATTLECRY"] = 1
+    face, prob = _lethal(gs)
+    assert prob == 0.0, (face, prob)
+    card.tags["POWERED_UP"] = 1
+    face, prob = _lethal(gs)
+    assert face >= 3 and prob >= 0.95, (face, prob)
+
+
+def test_wave_pool_hits_both_sides():
+    from hdt_python.arena_gap_2026_12 import _bc_wave_pool
+
+    t = [{"entity_id": 20, "kind": "minion", "atk": 2, "health": 1, "taunt": True}]
+    f = [{"kind": "minion", "entity_id": 10, "atk": 3, "health": 3, "attacks_left": 1, "can_face": True}]
+    _bc_wave_pool(t, f, mult=1, body=None)
+    assert not any(u.get("health", 0) > 0 for u in t)
+    assert f[0]["atk"] == 2 and f[0]["health"] == 2
+
+
+def test_land_end_location_registered_random():
+    from hdt_python.location_board import get_location_def
+
+    d = get_location_def("VAC_425")
+    assert d is not None and d.uses_random
+
+
+def test_gilneas_flyer_silence_removes_taunt():
+    gs = _gs(5, mana=2)
+    _ready(gs, 10, 5, 5)
+    _minion(gs, 20, 2, 1, 8, taunt=True, card_id="T18")
+    _hand_spell(gs, 30, 1, "WORK_017t", 2)
+    face, prob = _lethal(gs)
+    assert face >= 5 and prob >= 0.95, (face, prob)
+
+
+def test_crop_rotation_rush_tokens_clear_taunt():
+    gs = _gs(5, mana=3)
+    _ready(gs, 10, 5, 5)
+    _minion(gs, 20, 2, 1, 4, taunt=True, card_id="T14")
+    _hand_spell(gs, 30, 1, "WW_368", 3)
+    face, prob = _lethal(gs)
+    assert face >= 5 and prob >= 0.95, (face, prob)
+
+
+def test_festering_devourer_destroys_taunt():
+    gs = _gs(5, mana=7)
+    _ready(gs, 10, 5, 5)
+    _minion(gs, 20, 2, 1, 12, taunt=True, card_id="T112")
+    card = _hand_minion(gs, 30, 1, 9, 6, 7, card_id="BE_781t12")
+    card.tags["BATTLECRY"] = 1
+    face, prob = _lethal(gs)
+    assert face >= 5 and prob >= 0.95, (face, prob)

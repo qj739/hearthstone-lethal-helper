@@ -23,6 +23,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from hdt_python.lethal_miss_audit import miss_reports_dir  # noqa: E402
 from hdt_python.power_parser import GameState, PowerLogParser  # noqa: E402
 from hdt_python.reconcile import ActionReconciler  # noqa: E402
+import hdt_python.spell_board  # noqa: E402,F401
+from hdt_python.arena_season_bulk import register_arena_season_gap  # noqa: E402
+
+# 与实时追踪（hdt_tracker）一致：先登记批量接入的卡牌，否则离线回放把它们都当成「未建模」跳过
+with contextlib.redirect_stdout(io.StringIO()):
+    register_arena_season_gap()
 
 
 def collect_logs(paths):

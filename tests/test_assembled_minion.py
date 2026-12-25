@@ -34,3 +34,11 @@ def test_normal_vaultkeeper_uses_printed_battlecry():
 
 def test_assembled_vaultkeeper_battlecry_not_simulated():
     assert hand_battlecry_minions(_gs(True), 1, 10) == []
+
+
+def test_craftable_power_tag_alone_is_not_assembled():
+    """滑行者巨怪等正常牌也带 CRAFTABLE_OUTPUT_POWER=1，不能当成组装随从跳过。"""
+    gs = _gs(False)
+    gs.get_entity(30).tags["CRAFTABLE_OUTPUT_POWER"] = 1
+    ids = [c.entity_id for c, _d, _cost in hand_battlecry_minions(gs, 1, 10)]
+    assert ids == [30]

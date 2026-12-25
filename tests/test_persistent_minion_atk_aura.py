@@ -129,3 +129,21 @@ def test_summoned_charge_minion_gets_aura():
     fighters = lc._build_fighters(lc._board_view_for_fighters(1), 1)
     _summon_friendly_fighter(fighters, 1, 1, charge=True, card_id="BE_730t")
     assert fighters[-1]["atk"] == 2
+
+
+def _rush_vs_taunt(auras: int):
+    """对方 5 血嘲讽、5 血英雄；我方场上 5/5 可攻击；手牌 4/4 突袭（3 费）。"""
+    gs = _game(5, auras=auras)
+    _ready_minion(gs, 10, 5, 5)
+    _minion(gs, 20, 2, 1, 5, taunt=True, card_id="TAUNT15")
+    _hand_minion(gs, 30, 1, 4, 4, 3, card_id="RUSH44", rush=True)
+    return _face(gs)
+
+
+def test_hand_rush_minion_gets_aura_to_kill_taunt():
+    # 有光环：突袭 5 攻刚好打掉 5 血嘲讽，场上 5/5 打脸斩杀
+    face, prob = _rush_vs_taunt(1)
+    assert face >= 5 and prob >= 0.95, (face, prob)
+    # 没光环：突袭只有 4 攻，打不掉嘲讽，不能斩
+    face, prob = _rush_vs_taunt(0)
+    assert prob == 0.0, (face, prob)

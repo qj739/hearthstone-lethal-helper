@@ -273,9 +273,6 @@ def _summon_friendly_minion_dr(
         "attacks_left": attacks_left,
         "can_face": can_face,
     })
-    from .spell_board import apply_leokk_aura_on_minion_added
-
-    apply_leokk_aura_on_minion_added(fighters, fighters[-1])
 
 
 def _damage_and_maybe_dr(

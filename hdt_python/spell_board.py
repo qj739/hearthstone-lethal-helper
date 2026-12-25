@@ -384,7 +384,6 @@ def _steal_enemy_minion_to_fighter(
         "rush": False,
         "charge": False,
     })
-    apply_leokk_aura_on_minion_added(fighters, fighters[-1])
     unit["health"] = 0
     _remove_dead_taunts(taunts)
     return True
@@ -1225,9 +1224,21 @@ def _persistent_minion_atk_bonus(fighters: List[dict]) -> int:
     )
 
 
+def _gets_persistent_minion_atk(unit: dict) -> bool:
+    """只有两类要补加成：手牌打出的冲锋随从（手牌 ATK 不含加成）、DK 技能召出的食尸鬼。
+    其他召唤出的随从本回合不能攻击，不影响斩杀，不加。"""
+    if unit.get("from_hand"):
+        return True
+    from .hero_power_board import DK_GHOUL_TOKEN_IDS
+
+    return str(unit.get("card_id") or "") in DK_GHOUL_TOKEN_IDS
+
+
 def apply_persistent_minion_atk_on_added(fighters: List[dict], new_unit: dict) -> None:
-    """新加入的友方随从：补上玩家身上常驻的「你的随从 +N 攻」（每个随从只加一次）。"""
+    """手牌冲锋随从 / DK 食尸鬼上场：补上玩家身上常驻的「你的随从 +N 攻」（只加一次）。"""
     if new_unit.get("kind") != "minion" or new_unit.get("_persistent_atk_applied"):
+        return
+    if not _gets_persistent_minion_atk(new_unit):
         return
     bonus = _persistent_minion_atk_bonus(fighters)
     if bonus <= 0:

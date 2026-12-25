@@ -313,7 +313,9 @@ class ActionReconciler:
             tgt = next((t for t in enemy if t.get("entity_id") == target), None)
             if tgt is None:
                 return "target_not_modeled"
-            ck._apply_single_attack(attacker, tgt, enemy_board=enemy, fighters=fighters)
+            heal = ck._apply_single_attack(attacker, tgt, enemy_board=enemy, fighters=fighters)
+            # 攻击对方吸血随从：它的反击给对手英雄回血（不超过已损失生命）
+            face = -ck._cap_opponent_heal(heal)
             from .deathrattle import remove_dead_taunts
             remove_dead_taunts(enemy)
         pred = self._prediction_from_sim(pending, fighters, enemy, face, body_card_id=None)

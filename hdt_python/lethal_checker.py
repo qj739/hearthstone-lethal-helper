@@ -404,6 +404,21 @@ class LethalChecker:
         finally:
             self._end_lethal_budget()
 
+    def _cap_opponent_heal(self, heal: int) -> int:
+        """对手回血不能超过已损失的生命值（如 29/30 时吸血 3 只回 1）。"""
+        heal = int(heal or 0)
+        if heal <= 0:
+            return 0
+        opp = self.game_state.opponent_player_id
+        hero = self.game_state.get_hero(opp) if opp is not None else None
+        if hero is None:
+            return heal
+        max_hp = int(getattr(hero, "health", 0) or 0)
+        cur = int(getattr(hero, "current_health", 0) or 0)
+        if max_hp <= 0:
+            return heal
+        return min(heal, max(0, max_hp - cur))
+
     def get_opponent_effective_hp(self) -> int:
         """对手有效血量（含护甲、清嘲吸血、清嘲/法术触发亡语加甲）"""
         _, _, opp_total = self.get_opponent_health()
@@ -418,7 +433,7 @@ class LethalChecker:
                 deathrattle_armor,
                 int(getattr(self, "_overlay_deathrattle_armor", 0) or 0),
             )
-        return opp_total + lifesteal_heal + deathrattle_armor
+        return opp_total + self._cap_opponent_heal(lifesteal_heal) + deathrattle_armor
 
     def _overlay_line_threshold_hp(self, *, subtract_overlay_lifesteal: bool = False) -> int:
         """
@@ -426,7 +441,7 @@ class LethalChecker:
         避免 quick 清嘲 sticky 把「击杀预言师 +6」叠到「红牌休眠」线上导致假漏斩。
         """
         _, _, opp_total = self.get_opponent_health()
-        ls = int(getattr(self, "_overlay_lifesteal_heal", 0) or 0)
+        ls = self._cap_opponent_heal(int(getattr(self, "_overlay_lifesteal_heal", 0) or 0))
         dr = int(getattr(self, "_overlay_deathrattle_armor", 0) or 0)
         threshold = opp_total + ls + dr
         if subtract_overlay_lifesteal:
@@ -619,7 +634,9 @@ class LethalChecker:
         """
         threshold = self.get_opponent_effective_hp()
         if subtract_overlay_lifesteal:
-            threshold -= int(getattr(self, "_overlay_lifesteal_heal", 0) or 0)
+            threshold -= self._cap_opponent_heal(
+                int(getattr(self, "_overlay_lifesteal_heal", 0) or 0)
+            )
         return max(0, threshold)
 
     def _lethal_search_threshold_hp(self, *, subtract_overlay_lifesteal: bool = False) -> int:
@@ -1327,7 +1344,9 @@ class LethalChecker:
         if lethal_prob is not None:
             self._overlay_lethal_prob = lethal_prob
         else:
-            eff = self._lethal_threshold_hp()
+            # 最优线的吸血回血 / 亡语加甲要算进血线。_lethal_threshold_hp 在 _overlay_face_computed
+            # 置位前不含它们：清掉 3 攻吸血嘲讽后对手回到 8 血，5 点场攻曾被判为斩杀。
+            eff = max(self._lethal_threshold_hp(), self._overlay_line_threshold_hp())
             self._overlay_lethal_prob = 1.0 if total >= eff else 0.0
         self._overlay_uses_random = uses_random
         self._overlay_top_outcomes = top_outcomes or []
@@ -5905,15 +5924,18 @@ class LethalChecker:
         # 反击：被攻击的随从总会对攻击者造成等同其攻击力的伤害——即使它的圣盾挡掉了这次攻击
         # （旧逻辑只在「我方打出了伤害」时才反击，攻击圣盾随从的攻击者会被错误地当成没受伤）
         counter = int(taunt.get("atk", 0) or 0)
+        counter_dealt = 0  # 反击实际造成的伤害（圣盾 / 免疫挡掉则为 0）
         if counter > 0:
             if fighter.get("shield"):
                 fighter["shield"] = False
             elif fighter.get("hero_immune_on_attack"):
                 pass
-            elif taunt.get("poisonous") and fighter.get("kind") == "minion":
-                fighter["health"] = 0  # 剧毒只对随从生效
             else:
-                fighter["health"] -= counter
+                counter_dealt = counter
+                if taunt.get("poisonous") and fighter.get("kind") == "minion":
+                    fighter["health"] = 0  # 剧毒只对随从生效
+                else:
+                    fighter["health"] -= counter
 
         fighter["attacks_left"] -= 1
         if fighter.get("kind") == "weapon":
@@ -5926,7 +5948,9 @@ class LethalChecker:
         elif damage_dealt > 0 or not taunt.get("shield"):
             apply_crusader_buff_after_strike(fighter)
 
-        return damage_dealt if taunt.get("lifesteal") else 0
+        # 对方吸血随从：按它自己造成的伤害（反击）给对手英雄回血，不是它受到的伤害。
+        # 实战：1/1 攻击 3/4 吸血随从，对手回 3（旧逻辑按我方打出的 1 算，低估回血 → 可能误报斩杀）
+        return counter_dealt if taunt.get("lifesteal") else 0
 
     @staticmethod
     def _apply_mirror_attack_core(fighter: dict, target: dict) -> int:

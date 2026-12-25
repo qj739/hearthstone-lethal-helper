@@ -251,6 +251,8 @@ class GameState:
         self.entities: Dict[int, Entity] = {}
         self.game_entity_id: Optional[int] = None
         self.player_ids: Dict[int, int] = {}  # entity_id -> player_id
+        # 残骸：player_id -> {"raw": 累计获得, "spent": 已消耗, "absolute": 日志已写当前值}
+        self.player_corpse_state: Dict[int, dict] = {}
         self.local_player_id: Optional[int] = None  # 我方玩家ID
         self.opponent_player_id: Optional[int] = None
         self.local_player_id_locked: bool = False  # 战网名/FRIENDLY_PLAYER 已锁定，手牌推断不可覆盖
@@ -292,6 +294,7 @@ class GameState:
         self.entities.clear()
         self.game_entity_id = None
         self.player_ids.clear()
+        self.player_corpse_state.clear()
         self.local_player_id = None
         self.opponent_player_id = None
         self.local_player_id_locked = False
@@ -333,6 +336,7 @@ class GameState:
         self.entities.clear()
         self.game_entity_id = None
         self.player_ids.clear()
+        self.player_corpse_state.clear()
         self.weapon_entity_ids.clear()
         self.hero_entity_ids.clear()
         self.active_player_id = None
@@ -590,9 +594,11 @@ _PLAYER_MANA_TAGS = frozenset({
     "RESOURCES_USED",
     "TEMP_RESOURCES",
     "MAXRESOURCES",
-    "CORPSES",
-})
-# 残骸消耗：日志常只涨 CORPSES_SPENT、不减 CORPSES（如吸血鬼之吻），需自行扣减
+})  # CORPSES 单独处理（累计获得 - 已消耗），见 _handle_corpses
+# 残骸：日志里玩家的 CORPSES 是「本局累计获得」，消耗时只涨 CORPSES_SPENT_THIS_GAME、
+# CORPSES 不减（2026-12-24 的 17 局日志里从未减少过）。可用残骸 = CORPSES - CORPSES_SPENT。
+# 若某玩家的 CORPSES 出现减少（说明日志已写当前值），对该玩家改为直接使用 CORPSES。
+_PLAYER_CORPSE_TAG = "CORPSES"
 _PLAYER_CORPSE_SPENT_TAG = "CORPSES_SPENT_THIS_GAME"
 # 写在 Player 战网名实体上、需同步到 Player 实体（连击、疲劳等）
 _PLAYER_TURN_TAGS = frozenset({
@@ -1227,8 +1233,14 @@ class PowerLogParser(LogWatcher):
                 if hero:
                     self._apply_tag(hero.entity_id, tag, value, controller_from_tag_change=False)
                 return
-            if pid is not None and tag == _PLAYER_CORPSE_SPENT_TAG:
-                self._handle_corpses_spent(pid, value)
+            if pid is not None and tag in (_PLAYER_CORPSE_SPENT_TAG, _PLAYER_CORPSE_TAG):
+                # PowerTaskList 是动画滞后重放，会把旧的（更小的）值写回来：残骸只认 GameState
+                if self._from_power_tasklist:
+                    return
+                if tag == _PLAYER_CORPSE_SPENT_TAG:
+                    self._handle_corpses_spent(pid, value)
+                else:
+                    self._handle_corpses(pid, value)
                 return
             if pid is not None and tag in _PLAYER_TURN_TAGS:
                 for peid, ppid in self.game_state.player_ids.items():
@@ -1252,28 +1264,64 @@ class PowerLogParser(LogWatcher):
             return True
         return False
 
+    def _corpse_state(self, player_id: int) -> dict:
+        gs = self.game_state
+        if not hasattr(gs, "player_corpse_state"):
+            gs.player_corpse_state = {}
+        return gs.player_corpse_state.setdefault(
+            player_id, {"raw": None, "spent": 0, "absolute": False},
+        )
+
+    def _write_hero_corpses(self, player_id: int, value: int) -> None:
+        hero = self.game_state.get_hero(player_id)
+        if hero is None:
+            return
+        self._apply_tag(
+            hero.entity_id, "CORPSES", str(max(0, int(value))),
+            controller_from_tag_change=False,
+        )
+
+    def _handle_corpses(self, player_id: int, value: str) -> None:
+        """玩家 CORPSES（累计获得）→ 英雄上的可用残骸 = 累计获得 - 已消耗。"""
+        try:
+            new_raw = int(value)
+        except ValueError:
+            return
+        st = self._corpse_state(player_id)
+        if st["raw"] is not None and new_raw < st["raw"]:
+            st["absolute"] = True  # 日志已写当前值（有减少），直接用
+        st["raw"] = new_raw
+        if st["absolute"]:
+            self._write_hero_corpses(player_id, new_raw)
+        else:
+            self._write_hero_corpses(player_id, new_raw - st["spent"])
+
     def _handle_corpses_spent(self, player_id: int, value: str) -> None:
-        """CORPSES_SPENT 增加时同步扣减英雄 CORPSES（Power.log 常漏写 CORPSES 减少）。"""
+        """CORPSES_SPENT_THIS_GAME 变化时更新英雄上的可用残骸（日志不减 CORPSES）。"""
         try:
             new_spent = int(value)
         except ValueError:
             return
+        st = self._corpse_state(player_id)
+        old_spent = st["spent"]
+        st["spent"] = new_spent
         hero = self.game_state.get_hero(player_id)
-        if hero is None:
+        if hero is not None:
+            self._apply_tag(
+                hero.entity_id, _PLAYER_CORPSE_SPENT_TAG, str(new_spent),
+                controller_from_tag_change=False,
+            )
+        if st["absolute"]:
+            return  # 日志的 CORPSES 已是当前值，消耗会体现在它的减少上
+        if st["raw"] is not None:
+            self._write_hero_corpses(player_id, st["raw"] - new_spent)
             return
-        old_spent = int(hero.tags.get(_PLAYER_CORPSE_SPENT_TAG, 0) or 0)
-        self._apply_tag(
-            hero.entity_id, _PLAYER_CORPSE_SPENT_TAG, str(new_spent),
-            controller_from_tag_change=False,
-        )
+        # 还没见过 CORPSES 原值：按增量从当前值里扣
         delta = new_spent - old_spent
-        if delta <= 0:
+        if delta <= 0 or hero is None:
             return
         old_corpses = int(hero.tags.get("CORPSES", 0) or 0)
-        self._apply_tag(
-            hero.entity_id, "CORPSES", str(max(0, old_corpses - delta)),
-            controller_from_tag_change=False,
-        )
+        self._write_hero_corpses(player_id, old_corpses - delta)
 
     def _handle_player_current_player(self, entity_str: str, value: str):
         """Player 实体上的 CURRENT_PLAYER 是 0/1 标志，不是 PlayerID。"""

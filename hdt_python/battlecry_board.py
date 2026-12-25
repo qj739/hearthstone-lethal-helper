@@ -123,12 +123,26 @@ def get_battlecry_def(card_id: str) -> Optional[BoardSpellDef]:
     return BOARD_BATTLECRY.get("CORE_" + card_id)
 
 
+def is_assembled_minion(card) -> bool:
+    """组装（可制作）随从：战吼是组装出来的技能（CRAFTABLE_OUTPUT_POWER），不是卡面文字。
+
+    例：组装出的「库区守卫」实际战吼是给手牌随从加属性，并不会使相邻随从 +2/+2。
+    组装技能无法从卡牌数据得知，斩杀侧不按卡面模拟，避免误报。
+    """
+    tags = getattr(card, "tags", None) or {}
+    return int(tags.get("ASSEMBLED_MINION", 0) or 0) == 1 or int(
+        tags.get("CRAFTABLE_OUTPUT_POWER", 0) or 0
+    ) == 1
+
+
 def hand_battlecry_minions(
     gs: "GameState", player_id: int, available_mana: int,
 ) -> List[Tuple["Entity", BoardSpellDef, int]]:
     result: List[Tuple[Entity, BoardSpellDef, int]] = []
     for card in gs.get_hand(player_id):
         if not card.is_minion:
+            continue
+        if is_assembled_minion(card):
             continue
         defn = get_battlecry_def(card.card_id or "")
         if not defn:

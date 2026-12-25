@@ -38,12 +38,14 @@ from .spell_board import (
 
 _GS_PREFIX = "GameState.DebugPrintPower() -"
 _BLOCK_TYPE_RE = re.compile(r"BLOCK_START BlockType=(\w+)")
+# 实体括号里可能嵌一层括号：未揭示的奥秘是 "UNKNOWN ENTITY [cardType=INVALID] id=24 zone=SECRET ..."
+_ENT_INNER = r"(?:[^\[\]]|\[[^\]]*\])*?"
 _BLOCK_ENTITY_RE = re.compile(
-    r"BlockType=\w+ Entity=\[[^\]]*?\bid=(\d+)[^\]]*?\bzone=(\w+)[^\]]*?"
-    r"\bcardId=(\S*)[^\]]*?\bplayer=(\d+)\]"
+    r"BlockType=\w+ Entity=\[" + _ENT_INNER + r"\bid=(\d+)" + _ENT_INNER + r"\bzone=(\w+)"
+    + _ENT_INNER + r"\bcardId=(\S*)" + _ENT_INNER + r"\bplayer=(\d+)\]"
 )
-_TARGET_ID_RE = re.compile(r"Target=\[[^\]]*?\bid=(\d+)")
-_TAG_ENTITY_ID_RE = re.compile(r"TAG_CHANGE Entity=\[[^\]]*?\bid=(\d+)")
+_TARGET_ID_RE = re.compile(r"Target=\[" + _ENT_INNER + r"\bid=(\d+)")
+_TAG_ENTITY_ID_RE = re.compile(r"TAG_CHANGE Entity=\[" + _ENT_INNER + r"\bid=(\d+)")
 
 # 本模块写出的报告：lethal_misses/recon/
 _RECON_DIR = "recon"

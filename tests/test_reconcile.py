@@ -312,6 +312,21 @@ def test_opponent_secret_trigger_skips():
     assert rec.stats["skip:secret"] == 1 and rec.stats["checked"] == 0
 
 
+def test_hidden_opponent_secret_trigger_skips():
+    """未揭示的奥秘实体名是 "UNKNOWN ENTITY [cardType=INVALID]"，内嵌括号也要能识别。"""
+    gs = _gs()
+    _hand_spell(gs, 30, 1, "CS2_029", 4)
+    rec = _rec(gs)
+    rec.on_line(_play(30, "CS2_029", OPP_HERO))
+    rec.on_line(GS + "    BLOCK_START BlockType=TRIGGER Entity=[UNKNOWN ENTITY [cardType=INVALID] "
+                "id=60 zone=SECRET zonePos=0 cardId= player=2] EffectCardId= EffectIndex=0 "
+                "Target=0 SubOption=-1 TriggerKeyword=SECRET \n")
+    rec.on_line(GS + "    BLOCK_END\n")
+    rec.on_line(END)
+    rec.flush()
+    assert rec.stats["skip:secret"] == 1 and rec.stats["checked"] == 0
+
+
 def test_nested_friendly_triggers_are_recorded():
     gs = _gs()
     _hand_spell(gs, 30, 1, "CS2_029", 4)

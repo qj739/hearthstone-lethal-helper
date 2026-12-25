@@ -36,6 +36,49 @@ def test_corpses_spent_decrements_corpses_tag():
     assert int(hero.tags["CORPSES_SPENT_THIS_GAME"]) == 6
 
 
+
+def _corpse_gs():
+    gs = GameState()
+    gs.local_player_id = 2
+    gs.opponent_player_id = 1
+    gs.player_names[2] = "LocalPlayer#0001"
+    gs.player_ids[3] = 2
+    hero = gs.get_entity(64)
+    hero.cardtype = "HERO"
+    hero.controller = 2
+    gs.hero_entity_ids[2] = 64
+    return gs, PowerLogParser("dummy.log", gs)
+
+
+def test_corpses_tag_is_cumulative_gained_minus_spent():
+    # 实战日志：CORPSES 15 → 消耗到 12 → CORPSES 16，残骸遍野实际只打了 4
+    gs, parser = _corpse_gs()
+    parser._handle_corpses(2, "15")
+    assert player_corpses(gs, 2) == 15
+    parser._handle_corpses_spent(2, "12")
+    assert player_corpses(gs, 2) == 3
+    parser._handle_corpses(2, "16")
+    assert player_corpses(gs, 2) == 4
+
+
+def test_corpses_tag_decrease_switches_to_absolute():
+    # 若日志里 CORPSES 出现减少，说明写的是当前值：直接使用，不再扣已消耗
+    gs, parser = _corpse_gs()
+    parser._handle_corpses(2, "8")
+    parser._handle_corpses(2, "5")
+    assert player_corpses(gs, 2) == 5
+    parser._handle_corpses_spent(2, "3")
+    assert player_corpses(gs, 2) == 5
+
+
+def test_corpses_state_resets_with_new_game():
+    gs, parser = _corpse_gs()
+    parser._handle_corpses(2, "10")
+    parser._handle_corpses_spent(2, "4")
+    gs.reset()
+    assert gs.player_corpse_state == {}
+
+
 def _setup_dual_kiss_board(gs, *, corpses: int, opp_hp: int = 19):
     gs.local_player_id = 1
     gs.opponent_player_id = 2
@@ -174,3 +217,20 @@ if __name__ == "__main__":
     test_drink_blood_double_kiss_needs_six_corpses()
     test_last_game_corpses_after_kiss_spent()
     print("all ok")
+
+
+def test_corpses_from_log_lines_ignore_lagging_power_tasklist():
+    gs, parser = _corpse_gs()
+    gs.in_game = True  # 不在对局中时日志行不处理
+    gs_pre = "D 00:00:00.0000000 GameState.DebugPrintPower() -     TAG_CHANGE Entity=LocalPlayer#0001 "
+    ptl_pre = "D 00:00:00.0000000 PowerTaskList.DebugPrintPower() -     TAG_CHANGE Entity=LocalPlayer#0001 "
+    for line in (
+        gs_pre + "tag=CORPSES value=15 ",
+        gs_pre + "tag=CORPSES_SPENT_THIS_GAME value=12 ",
+        gs_pre + "tag=CORPSES value=16 ",
+        ptl_pre + "tag=CORPSES value=15 ",  # 动画滞后重放的旧值
+        ptl_pre + "tag=CORPSES_SPENT_THIS_GAME value=12 ",
+    ):
+        with contextlib.redirect_stdout(io.StringIO()):
+            parser.process_line(line)
+    assert player_corpses(gs, 2) == 4

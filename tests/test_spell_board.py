@@ -6880,3 +6880,25 @@ if __name__ == "__main__":
     test_eudora_beauty_beast_transform()
     test_eudora_embers_empty_board_face()
     print("all passed")
+
+
+def test_p0_asphyxiate_tie_is_random():
+    """窒息：攻击力并列最高时随机消灭其一（标记为随机牌走 MC）。"""
+    import random as _random
+    from hdt_python.spell_board import get_board_spell_def
+    from hdt_python.spell_p0_remove import _apply_asphyxiate
+
+    assert get_board_spell_def("CORE_RLK_087").uses_random
+    killed = set()
+    for seed in range(40):
+        ts = [
+            {"entity_id": 1, "kind": "minion", "atk": 5, "health": 8, "taunt": False, "shield": False},
+            {"entity_id": 2, "kind": "minion", "atk": 5, "health": 5, "taunt": False, "shield": False},
+            {"entity_id": 3, "kind": "minion", "atk": 2, "health": 9, "taunt": False, "shield": False},
+        ]
+        _apply_asphyxiate(ts, [], mult=1, enemy_shield=False, rng=_random.Random(seed))
+        alive = {t["entity_id"] for t in ts if t.get("health", 0) > 0}
+        dead = sorted({1, 2, 3} - alive)
+        assert len(dead) == 1 and dead[0] in (1, 2)
+        killed.add(dead[0])
+    assert killed == {1, 2}

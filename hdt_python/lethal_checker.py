@@ -5902,13 +5902,18 @@ class LethalChecker:
             if damage_dealt > 0 and fighter.get("poisonous"):
                 taunt["health"] = 0
 
-        if damage_dealt > 0 and taunt.get("poisonous"):
-            fighter["health"] = 0
-        elif taunt.get("atk", 0) > 0 and damage_dealt > 0:
+        # 反击：被攻击的随从总会对攻击者造成等同其攻击力的伤害——即使它的圣盾挡掉了这次攻击
+        # （旧逻辑只在「我方打出了伤害」时才反击，攻击圣盾随从的攻击者会被错误地当成没受伤）
+        counter = int(taunt.get("atk", 0) or 0)
+        if counter > 0:
             if fighter.get("shield"):
                 fighter["shield"] = False
-            elif not fighter.get("hero_immune_on_attack"):
-                fighter["health"] -= taunt["atk"]
+            elif fighter.get("hero_immune_on_attack"):
+                pass
+            elif taunt.get("poisonous") and fighter.get("kind") == "minion":
+                fighter["health"] = 0  # 剧毒只对随从生效
+            else:
+                fighter["health"] -= counter
 
         fighter["attacks_left"] -= 1
         if fighter.get("kind") == "weapon":

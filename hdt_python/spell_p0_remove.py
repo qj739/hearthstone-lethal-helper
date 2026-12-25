@@ -434,15 +434,20 @@ def _apply_asphyxiate(
     *,
     mult: int,
     enemy_shield: bool,
+    rng: Optional[random.Random] = None,
     **_kw,
 ) -> SpellApplyResult:
-    """窒息：消灭攻击力最高的敌方随从。"""
+    """窒息：消灭攻击力最高的敌方随从；攻击力并列最高时游戏随机选一个（走 MC）。"""
     living = _living_enemy_board_minions(taunts)
     if not living:
         return SpellApplyResult()
     top_atk = max(t.get("atk", 0) for t in living)
     pool = [t for t in living if t.get("atk", 0) == top_atk]
-    best = max(pool, key=lambda t: (t.get("health", 0), t.get("taunt", False)))
+    if len(pool) == 1 or rng is None:
+        # 无随机源（确定性路径）：保持旧的固定选择，结果可复现
+        best = max(pool, key=lambda t: (t.get("health", 0), t.get("taunt", False)))
+    else:
+        best = rng.choice(pool)
     for unit in taunts:
         if unit.get("entity_id") == best.get("entity_id"):
             _destroy_enemy_minion(unit, taunts, fighters)
@@ -832,7 +837,7 @@ def _register_p0_remove() -> None:
         (("JAM_022",), 1, "致聋术", _apply_deafen, False, None),
         (("TIME_433",), 3, "抹除存在", _apply_cease_to_exist, True, None),
         (("CFM_696",), 2, "衰变", _apply_devolve, False, None),
-        (("CORE_RLK_087",), 3, "窒息", _apply_asphyxiate, False, None),
+        (("CORE_RLK_087",), 3, "窒息", _apply_asphyxiate, True, None),  # 并列最高攻随机
         (("TTN_932",), 1, "混乱吞噬", _apply_chaotic_consumption, False, None),
         (("DMF_117", "DMF_117t", "DMF_117t2"), 4, "连环灾难", _apply_cascading_disaster, True, None),
         (("CORE_EX1_309",), 4, "灵魂虹吸", _apply_siphon_soul, False, None),

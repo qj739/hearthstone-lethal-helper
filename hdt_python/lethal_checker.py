@@ -5419,6 +5419,11 @@ class LethalChecker:
                 charge_damage = hand_minion_attack(card)
             else:
                 continue
+            if charge_damage > 0:
+                # 手牌里的 ATK 不含「你的随从 +N 攻」常驻加成，上场后才生效
+                from .spell_board import count_persistent_minion_atk_aura
+
+                charge_damage += count_persistent_minion_atk_aura(self.game_state, attacker_id)
             actual_cost = hand_minion_cost(card, self.game_state, attacker_id)
             if actual_cost <= available_mana and charge_damage > 0:
                 from .board_damage import attacks_per_turn, is_silenced
@@ -5562,17 +5567,30 @@ class LethalChecker:
             )
             by_id[eid]["attacks_left"] += max(card.attacks_per_turn - used, 0)
 
-        from .spell_board import count_board_leokk, stamp_board_leokk_aura
+        from .spell_board import (
+            count_board_leokk,
+            count_persistent_minion_atk_aura,
+            stamp_board_leokk_aura,
+            stamp_persistent_minion_atk_aura,
+        )
 
         leokk_n = count_board_leokk(self.game_state, player_id)
         stamp_board_leokk_aura(list(by_id.values()), leokk_n)
+        persistent_atk = count_persistent_minion_atk_aura(self.game_state, player_id)
+        stamp_persistent_minion_atk_aura(list(by_id.values()), persistent_atk)
 
         fighters = [
             f for f in by_id.values()
             if f["attacks_left"] > 0 and (f["atk"] > 0 or f.get("can_face"))
         ]
-        # 场上有雷欧克但无人可攻击时，保留光环计数供手牌冲锋/召唤挂载
-        if leokk_n > 0 and not any(int(f.get("_board_leokk_count", 0) or 0) for f in fighters):
+        # 场上有雷欧克 / 常驻加攻但无人可攻击时，保留光环计数供手牌冲锋/召唤挂载
+        need_leokk = leokk_n > 0 and not any(
+            int(f.get("_board_leokk_count", 0) or 0) for f in fighters
+        )
+        need_persistent = persistent_atk > 0 and not any(
+            int(f.get("_persistent_minion_atk", 0) or 0) for f in fighters
+        )
+        if need_leokk or need_persistent:
             fighters.append({
                 "kind": "minion",
                 "card_id": "",
@@ -5581,6 +5599,8 @@ class LethalChecker:
                 "attacks_left": 0,
                 "can_face": False,
                 "_board_leokk_count": leokk_n,
+                "_persistent_minion_atk": persistent_atk,
+                "_persistent_atk_applied": True,
             })
 
         # 本回合不能攻击的友方随从仍须进入 fighters，否则全体 AOE

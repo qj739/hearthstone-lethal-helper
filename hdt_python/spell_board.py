@@ -384,6 +384,7 @@ def _steal_enemy_minion_to_fighter(
         "rush": False,
         "charge": False,
     })
+    apply_leokk_aura_on_minion_added(fighters, fighters[-1])
     unit["health"] = 0
     _remove_dead_taunts(taunts)
     return True
@@ -1173,6 +1174,69 @@ def _living_active_leokk_count(fighters: List[dict]) -> int:
     return marked
 
 
+# 「本局剩余时间内，你的随从拥有 +N 攻击力」：日志里是挂在玩家实体（Player）上的附魔，
+# 之后每个上场的随从都会自动得到加攻附魔（如 VAC_426e2）。
+# 场上随从读到的 ATK 已含此加成；只需给模拟里新上场的随从（DK 技能食尸鬼、手牌冲锋、召唤等）补上。
+PERSISTENT_MINION_ATK_ENCHANTS: Dict[str, int] = {
+    "VAC_426e": 1,  # 伊丽扎·刺刃 亡语：活力变换
+}
+
+
+def count_persistent_minion_atk_aura(gs: "GameState", player_id: int) -> int:
+    """玩家身上「你的随从 +N 攻」常驻附魔的总加成（多份叠加）。"""
+    if gs is None or player_id is None:
+        return 0
+    player_ids = getattr(gs, "player_ids", {}) or {}
+    total = 0
+    for ent in list(gs.entities.values()):
+        bonus = PERSISTENT_MINION_ATK_ENCHANTS.get(ent.card_id or "")
+        if not bonus:
+            continue
+        zone = ent.tags.get("ZONE") or getattr(ent, "zone", None)
+        if zone != "PLAY":
+            continue
+        attached = int(ent.tags.get("ATTACHED", 0) or 0)
+        if attached in player_ids:
+            owner = player_ids[attached]
+        else:
+            target = gs.entities.get(attached) if attached else None
+            owner = getattr(target, "controller", None) if target is not None else None
+            if owner is None:
+                owner = ent.controller
+        if owner == player_id:
+            total += bonus
+    return total
+
+
+def stamp_persistent_minion_atk_aura(fighters: List[dict], bonus: int) -> None:
+    """场面读入的随从 ATK 已含常驻加攻：只打标记（已生效），并记下加成供新随从使用。"""
+    if bonus <= 0:
+        return
+    for f in fighters:
+        f["_persistent_minion_atk"] = bonus
+        if f.get("kind") == "minion":
+            f["_persistent_atk_applied"] = True
+
+
+def _persistent_minion_atk_bonus(fighters: List[dict]) -> int:
+    return max(
+        (int(f.get("_persistent_minion_atk", 0) or 0) for f in fighters),
+        default=0,
+    )
+
+
+def apply_persistent_minion_atk_on_added(fighters: List[dict], new_unit: dict) -> None:
+    """新加入的友方随从：补上玩家身上常驻的「你的随从 +N 攻」（每个随从只加一次）。"""
+    if new_unit.get("kind") != "minion" or new_unit.get("_persistent_atk_applied"):
+        return
+    bonus = _persistent_minion_atk_bonus(fighters)
+    if bonus <= 0:
+        return
+    new_unit["atk"] = int(new_unit.get("atk", 0) or 0) + bonus
+    new_unit["_persistent_atk_applied"] = True
+    new_unit["_persistent_minion_atk"] = bonus
+
+
 def count_board_leokk(gs: "GameState", player_id: int) -> int:
     """场上存活且未沉默的雷欧克数量（含本回合无法攻击的）。"""
     from .board_damage import is_silenced
@@ -1214,6 +1278,7 @@ def apply_leokk_aura_on_minion_added(fighters: List[dict], new_unit: dict) -> No
         return
     if int(new_unit.get("health", 0) or 0) <= 0:
         return
+    apply_persistent_minion_atk_on_added(fighters, new_unit)
 
     if _is_leokk_card_id(str(new_unit.get("card_id") or "")) and not new_unit.get("silenced"):
         for u in fighters:

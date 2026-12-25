@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """常驻光环「本局剩余时间内，你的随从拥有 +1 攻击力」（伊丽扎·刺刃 VAC_426 亡语，附魔 VAC_426e）。
 
-场上随从读到的 ATK 已含加成；只给手牌冲锋随从（手牌 ATK 不含加成）和 DK 技能食尸鬼补上，
-其他召唤出的随从不加。
+光环对我方场上所有随从生效。场上随从读到的 ATK 已含加成，不再加；
+模拟里新上场的随从（手牌冲锋、DK 技能食尸鬼、法术/战吼召唤等）各补一次。
 """
 import sys
 from pathlib import Path
@@ -121,12 +121,11 @@ def test_summoned_ghoul_gets_aura_once():
     assert ghoul["card_id"] == "HERO_11bpt" and ghoul["atk"] == 2
 
 
-def test_other_summons_do_not_get_aura():
+def test_summoned_charge_minion_gets_aura():
+    # 法术召出的冲锋野猪（1/1）上场后也是 2 攻
     gs = _game(10)
     _ready_minion(gs, 10, 3, 3)
     lc = LethalChecker(gs)
     fighters = lc._build_fighters(lc._board_view_for_fighters(1), 1)
     _summon_friendly_fighter(fighters, 1, 1, charge=True, card_id="BE_730t")
-    assert fighters[-1]["atk"] == 1
-    _summon_friendly_fighter(fighters, 2, 2, card_id="SOME_TOKEN")
     assert fighters[-1]["atk"] == 2

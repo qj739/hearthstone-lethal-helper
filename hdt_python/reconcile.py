@@ -8,9 +8,13 @@
 #   - 敌方英雄：掉血量（含护甲）
 #   - 动作前已在场的敌方随从：逐个比较血量 / 是否死亡
 #   - 动作前已在场的我方随从：攻击力总和、血量总和（加攻目标可能与玩家所选不同，只比总量）
-#   - 新召唤的我方随从：数量、攻击力总和（不含打出的随从本体）
+#   - 新召唤、本回合能攻击的我方随从（冲锋/突袭，如 DK 技能的食尸鬼）：数量、攻击力总和
+#     （不含打出的随从本体；地标/亡语/嘲讽等本回合不能攻击的召唤不影响斩杀，不对账）
 #   - 攻击动作：攻击方随从剩余血量
-# 亡语在动作之后单独的 DEATHS 块里结算，不在这里比较。
+# 比较时机：动作块结束后若紧跟死亡结算（DEATHS 块），等它结束再读实际场面——剧毒/消灭标记
+# （TO_BE_DESTROYED）、复生、亡语都在 DEATHS 里结算，模拟器则在动作内立即结算死亡。
+# 归因：同一动作里对手的牌触发了效果（加护甲、亡语等）时，单独归为「对手牌触发」，
+# 不算到我方这张牌的错误次数里。
 #
 # 跳过（只计数、不报错）：未建模的牌、随机效果、触发了对手奥秘、模拟器没按日志目标结算等。
 from __future__ import annotations
@@ -39,9 +43,15 @@ _BLOCK_ENTITY_RE = re.compile(
     r"\bcardId=(\S*)[^\]]*?\bplayer=(\d+)\]"
 )
 _TARGET_ID_RE = re.compile(r"Target=\[[^\]]*?\bid=(\d+)")
+_TAG_ENTITY_ID_RE = re.compile(r"TAG_CHANGE Entity=\[[^\]]*?\bid=(\d+)")
 
 # 本模块写出的报告：lethal_misses/recon/
 _RECON_DIR = "recon"
+
+
+def _new_game_stamp() -> str:
+    """对局时间戳精确到毫秒：离线批量回放时同一秒内会处理多局，日志/报告文件名不能撞。"""
+    return datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
 
 
 def reconcile_enabled() -> bool:
@@ -76,16 +86,22 @@ class ActionReconciler:
         self.per_card: Dict[str, Counter] = {}
         self.mismatches: List[Dict[str, Any]] = []
         self._game_lines: List[str] = []
-        self._game_stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        self._game_stamp = _new_game_stamp()
         self._seq = 0
         self._actor_eid: Optional[int] = None
+        # 动作块已结束、等待紧随其后的 DEATHS 块结算完再比较
+        self._awaiting: Optional[Dict[str, Any]] = None
+        self._in_deaths = False
 
     # ------------------------------------------------------------------ 输入
     def reset_game(self) -> None:
+        self.flush()
         self.depth = 0
         self.pending = None
+        self._awaiting = None
+        self._in_deaths = False
         self._game_lines = []
-        self._game_stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        self._game_stamp = _new_game_stamp()
 
     def on_line(self, raw: str) -> None:
         if not raw:
@@ -99,16 +115,40 @@ class ActionReconciler:
         if body.startswith("BLOCK_START"):
             self.depth += 1
             if self.depth == 1:
+                if self._awaiting is not None:
+                    if "BlockType=DEATHS" in body:
+                        self._in_deaths = True  # 等死亡结算完再比较
+                        return
+                    self.flush()  # 后面不是死亡结算：现在就比较
                 self._safe(self._begin, body)
-            elif self.pending is not None:
-                self._note_nested_block(body)
+            else:
+                watching = self.pending if self.pending is not None else self._awaiting
+                if watching is not None:
+                    self._note_nested_block(body, watching)
+            return
+        if body.startswith("TAG_CHANGE") and "tag=TO_BE_DESTROYED value=1" in body:
+            watching = self.pending if self.pending is not None else self._awaiting
+            if watching is not None:
+                m = _TAG_ENTITY_ID_RE.search(body)
+                if m:
+                    watching["to_be_destroyed"].add(int(m.group(1)))
             return
         if body.startswith("BLOCK_END"):
             if self.depth > 0:
                 self.depth -= 1
-            if self.depth == 0 and self.pending is not None:
-                pending, self.pending = self.pending, None
-                self._safe(self._finish, pending)
+            if self.depth != 0:
+                return
+            if self.pending is not None:
+                self._awaiting, self.pending = self.pending, None
+                return
+            if self._in_deaths:
+                self.flush()
+
+    def flush(self) -> None:
+        """立即比较等待中的动作（死亡结算结束、后面不是死亡结算、对局结束时调用）。"""
+        pending, self._awaiting, self._in_deaths = self._awaiting, None, False
+        if pending is not None:
+            self._safe(self._finish, pending)
 
     def _safe(self, fn, arg) -> None:
         try:
@@ -151,6 +191,8 @@ class ActionReconciler:
             "before": before,
             "secret_triggered": False,
             "other_triggers": [],
+            "opponent_triggers": [],
+            "to_be_destroyed": set(),
         }
         if btype == "PLAY":
             pred = self._predict_play(pending)
@@ -162,15 +204,20 @@ class ActionReconciler:
         pending["pred"] = pred
         self.pending = pending
 
-    def _note_nested_block(self, body: str) -> None:
-        pending = self.pending
+    def _note_nested_block(self, body: str, pending: Dict[str, Any]) -> None:
         em = _BLOCK_ENTITY_RE.search(body)
-        if not em or pending is None:
+        if not em:
             return
         eid, zone, cid, player = int(em.group(1)), em.group(2), em.group(3), int(em.group(4))
-        if "BlockType=TRIGGER" in body and zone == "SECRET" and player != self.gs.local_player_id:
+        local = self.gs.local_player_id
+        if "BlockType=TRIGGER" in body and zone == "SECRET" and player != local:
             pending["secret_triggered"] = True
-        elif eid != pending["actor_eid"] and cid and cid not in pending["other_triggers"]:
+        elif eid == pending["actor_eid"] or not cid:
+            return
+        elif player != local:
+            if cid not in pending["opponent_triggers"]:
+                pending["opponent_triggers"].append(cid)
+        elif cid not in pending["other_triggers"]:
             pending["other_triggers"].append(cid)
 
     # ------------------------------------------------------------ 预测
@@ -222,6 +269,7 @@ class ActionReconciler:
                 plan, enemy_target = SpellTargetPlan({actor.entity_id: target}), True
 
         fighters, enemy, shield = self._sim_inputs()
+        pending["pre_reborn_used"] = self._reborn_used_ids(fighters, enemy)
         with spell_target_plan(plan):
             res, _hp, _mana = apply_spell_sequence_with_meta(
                 enemy, fighters, [(defn, cost, actor)],
@@ -239,6 +287,7 @@ class ActionReconciler:
         my_hero = gs.get_hero(local)
         opp_hero = gs.get_hero(opp)
         fighters, enemy, shield = self._sim_inputs()
+        pending["pre_reborn_used"] = self._reborn_used_ids(fighters, enemy)
         aid = pending["actor_eid"]
         if my_hero is not None and aid == my_hero.entity_id:
             attacker = next((f for f in fighters if f.get("kind") in ("hero", "weapon")), None)
@@ -270,15 +319,33 @@ class ActionReconciler:
             pred["attacker_health"] = max(0, int(attacker.get("health", 0) or 0))
         return pred
 
+    @staticmethod
+    def _reborn_used_ids(fighters, enemy) -> set:
+        return {
+            u.get("entity_id") for u in list(fighters) + list(enemy)
+            if u.get("entity_id") is not None and u.get("reborn_used")
+        }
+
     def _prediction_from_sim(
         self, pending, fighters, enemy, face: int, *, body_card_id: Optional[str],
     ) -> Dict[str, Any]:
         before = pending["before"]
+        pre_reborn = pending.get("pre_reborn_used") or set()
+
+        def reborn_here(u) -> bool:
+            # 模拟器的复生是「原地复活」；游戏里原实体进坟场、复生体是新实体
+            return bool(u.get("reborn_used")) and u.get("entity_id") not in pre_reborn
+
+        # 溢出伤害：对手剩余血量就这么多，已斩杀时多出的伤害不算错
+        face = min(int(face), max(0, int(before["opp_hero_eff_hp"])))
         enemy_hp = {}
         alive = {t.get("entity_id"): t for t in enemy if t.get("entity_id") is not None}
         for eid in before["enemy"]:
             t = alive.get(int(eid))
-            enemy_hp[eid] = max(0, int(t.get("health", 0) or 0)) if t is not None else 0
+            if t is None or reborn_here(t):
+                enemy_hp[eid] = 0
+            else:
+                enemy_hp[eid] = max(0, int(t.get("health", 0) or 0))
         before_ids = {int(k) for k in before["friendly"]}
         atk_sum = hp_sum = 0
         new_cnt = new_atk = 0
@@ -286,10 +353,16 @@ class ActionReconciler:
             if f.get("kind") != "minion" or int(f.get("health", 0) or 0) <= 0:
                 continue
             eid = f.get("entity_id")
+            if reborn_here(f):
+                continue  # 原实体已死；复生体本回合不能攻击，不计入
             if eid is not None and int(eid) in before_ids:
                 atk_sum += int(f.get("atk", 0) or 0)
                 hp_sum += int(f.get("health", 0) or 0)
             elif not (body_card_id and f.get("card_id") == body_card_id):
+                # 只比本回合能攻击的新召唤（冲锋 / 突袭，如 DK 技能的食尸鬼）；
+                # 地标、亡语、嘲讽召唤等本回合不能攻击，不影响斩杀，不对账
+                if int(f.get("attacks_left", 0) or 0) <= 0:
+                    continue
                 new_cnt += 1
                 new_atk += int(f.get("atk", 0) or 0)
         return {
@@ -333,10 +406,14 @@ class ActionReconciler:
                 "board_ids": [e.entity_id for e in gs.get_board(local)],
             }
 
+        doomed = set_ids.get("_to_be_destroyed") or set()
+
         def hp(eid: str) -> int:
             ent = gs.entities.get(int(eid))
             if ent is None or (ent.zone or ent.tags.get("ZONE")) != "PLAY":
                 return 0
+            if int(eid) in doomed or int(ent.tags.get("TO_BE_DESTROYED", 0) or 0) == 1:
+                return 0  # 剧毒 / 消灭：已标记待消灭（没有跟死亡结算时也按死亡算）
             return max(0, int(ent.current_health))
 
         atk_sum = hp_sum = 0
@@ -351,6 +428,8 @@ class ActionReconciler:
             e for e in gs.get_board(local)
             if e.entity_id not in before_board and e.entity_id != self._actor_eid
             and int(e.current_health) > 0
+            # 只比本回合能攻击的新召唤（冲锋 / 突袭）；其余召唤不影响斩杀
+            and (int(e.tags.get("CHARGE", 0) or 0) or int(e.tags.get("RUSH", 0) or 0))
         ]
         return {
             "enemy_hero_damage": set_ids["opp_hero_eff_hp"] - opp_eff,
@@ -367,7 +446,9 @@ class ActionReconciler:
             self._skip(pending, "secret")
             return
         self._actor_eid = pending["actor_eid"]
-        actual = self._observe(pending["before"])
+        before = dict(pending["before"])
+        before["_to_be_destroyed"] = pending["to_be_destroyed"]
+        actual = self._observe(before)
         if pending["kind"] == "ATTACK" and "attacker_health" in pending["pred"]:
             ent = self.gs.entities.get(pending["actor_eid"])
             alive = ent is not None and (ent.zone or ent.tags.get("ZONE")) == "PLAY"
@@ -379,8 +460,15 @@ class ActionReconciler:
         if not diffs:
             self.stats["matched"] += 1
             return
-        counter["mismatched"] += 1
-        self.stats["mismatched"] += 1
+        if pending["opponent_triggers"]:
+            # 对手的牌在这个动作里触发了效果：不算我方这张牌的错，单独归类
+            counter["mismatched_opponent_trigger"] += 1
+            self.stats["mismatched_opponent_trigger"] += 1
+            for cid in pending["opponent_triggers"]:
+                self._card_counter(cid)["suspect_opponent_trigger"] += 1
+        else:
+            counter["mismatched"] += 1
+            self.stats["mismatched"] += 1
         self._report(pending, actual, diffs)
 
     def _diff(self, pending, pred, actual) -> List[Dict[str, Any]]:
@@ -391,8 +479,8 @@ class ActionReconciler:
             "enemy_hero_damage": "敌方英雄掉血",
             "friendly_atk_sum": "我方原有随从攻击力总和",
             "friendly_health_sum": "我方原有随从血量总和",
-            "new_friendly_count": "新召唤的我方随从数量",
-            "new_friendly_atk_sum": "新召唤的我方随从攻击力总和",
+            "new_friendly_count": "新召唤、本回合可攻击的我方随从数量",
+            "new_friendly_atk_sum": "新召唤、本回合可攻击的我方随从攻击力总和",
             "attacker_health": "攻击方剩余血量",
         }
         for key, label in labels.items():
@@ -467,6 +555,8 @@ class ActionReconciler:
             "target_entity_id": pending["target_eid"],
             "diffs": diffs,
             "other_triggers": pending["other_triggers"],
+            "opponent_triggers": pending["opponent_triggers"],
+            "attribution": "对手牌触发" if pending["opponent_triggers"] else "我方动作",
             "predicted": pending["pred"],
             "actual": actual,
             "before": pending["before"],
@@ -478,6 +568,8 @@ class ActionReconciler:
             f"{d['label']} 模拟 {d['predicted']} ≠ 实际 {d['actual']}" for d in diffs[:3]
         )
         hint = f"（同块还触发了: {', '.join(pending['other_triggers'][:3])}）" if pending["other_triggers"] else ""
+        if pending["opponent_triggers"]:
+            hint += f"（对手牌触发: {', '.join(pending['opponent_triggers'][:3])}，不计入我方）"
         print(f"[对账] ❗ 第{pending['turn']}回合 {name}: {summary}{hint}")
         if not self._write_reports:
             return
@@ -486,6 +578,9 @@ class ActionReconciler:
         game_log = self._save_game_log(out_dir)
         record["game_log"] = str(game_log) if game_log else ""
         path = out_dir / f"recon_{self._game_stamp}_{self._seq:03d}.json"
+        while path.exists():  # 双保险：重名就往后编号，绝不覆盖已有报告
+            self._seq += 1
+            path = out_dir / f"recon_{self._game_stamp}_{self._seq:03d}.json"
         text = json.dumps(record, ensure_ascii=False, indent=2, default=str)
         path.write_text(self._anonymize_text(text), encoding="utf-8")
         self._update_index(out_dir, record, path)
@@ -509,7 +604,10 @@ class ActionReconciler:
     @staticmethod
     def _signature(pending, diffs) -> str:
         fields = sorted({d["field"] for d in diffs})
-        return f"{pending['kind']}|{pending['card_id']}|{','.join(fields)}"
+        sig = f"{pending['kind']}|{pending['card_id']}|{','.join(fields)}"
+        if pending["opponent_triggers"]:
+            sig += "|对手:" + ",".join(sorted(pending["opponent_triggers"]))
+        return sig
 
     def _update_index(self, out_dir: Path, record: Dict[str, Any], path: Path) -> None:
         """按「动作类型 | 卡牌 | 不一致字段」去重计数，便于按出现次数排优先级。"""
@@ -553,5 +651,6 @@ class ActionReconciler:
         skips = {k[5:]: v for k, v in s.items() if k.startswith("skip:")}
         return (
             f"我方动作 {s['actions']}，已对账 {s['checked']}（一致 {s['matched']}，"
-            f"不一致 {s['mismatched']}），跳过 {dict(skips)}"
+            f"不一致 {s['mismatched']}，对手牌触发 {s['mismatched_opponent_trigger']}），"
+            f"跳过 {dict(skips)}"
         )

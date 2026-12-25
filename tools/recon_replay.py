@@ -58,6 +58,7 @@ def replay_file(path: Path, out_dir: Path, *, quiet: bool = True) -> ActionRecon
             except Exception:
                 continue
             rec.on_line(raw)
+    rec.flush()  # 最后一个动作可能还在等死亡结算
     rec.flush_stats()
     return rec
 
@@ -86,18 +87,28 @@ def main() -> int:
 
     print("\n== 汇总 ==")
     print(f"我方动作 {total['actions']}，已对账 {total['checked']}"
-          f"（一致 {total['matched']}，不一致 {total['mismatched']}）")
+          f"（一致 {total['matched']}，不一致 {total['mismatched']}，"
+          f"对手牌触发 {total['mismatched_opponent_trigger']}）")
     skips = {k[5:]: v for k, v in total.items() if k.startswith("skip:")}
     print(f"跳过: {skips}")
 
     idx_path = out_dir / "recon_index.json"
     if idx_path.is_file():
         index = json.loads(idx_path.read_text(encoding="utf-8"))
-        rows = sorted(index.values(), key=lambda r: -r["count"])
-        print("\n== 不一致（按出现次数）==")
-        for r in rows[:30]:
-            print(f"  {r['count']:4d}次  {r['kind']:6s} {r['card_id']:14s} {r['card_name']}"
-                  f"  字段: {', '.join(r['fields'])}  例: {r['last_report']}")
+        rows = sorted(index.items(), key=lambda kv: -kv[1]["count"])
+        own = [(sig, r) for sig, r in rows if "|对手:" not in sig]
+        opp = [(sig, r) for sig, r in rows if "|对手:" in sig]
+
+        def show(title, items):
+            print(f"\n== {title}（按出现次数）==")
+            for sig, r in items[:30]:
+                extra = f"  对手牌: {sig.split('|对手:', 1)[1]}" if "|对手:" in sig else ""
+                print(f"  {r['count']:4d}次  {r['kind']:6s} {r['card_id']:14s} {r['card_name']}"
+                      f"  字段: {', '.join(r['fields'])}{extra}  例: {r['last_report']}")
+
+        show("不一致：我方动作", own)
+        if opp:
+            show("不一致：对手牌触发（不计入我方卡牌）", opp)
     print(f"\n报告目录: {out_dir}")
     return 0
 

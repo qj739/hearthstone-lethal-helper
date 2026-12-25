@@ -174,7 +174,15 @@ def hand_all_board_plays(
         + hand_end_turn_minions(gs, player_id, available_mana)
         + board_location_plays(gs, player_id, available_mana)
         + hand_location_plays(gs, player_id, available_mana)
+        + _board_cthun_plays(gs, player_id, available_mana)
     )
+
+
+def _board_cthun_plays(gs, player_id, available_mana):
+    """场上的克苏恩，帝国之眼：每回合可激活一项未用过的技能（见 black_empire_p0）。"""
+    from .black_empire_p0 import board_cthun_activation_plays
+
+    return board_cthun_activation_plays(gs, player_id, available_mana)
 
 
 # 注册全部 P0 战吼

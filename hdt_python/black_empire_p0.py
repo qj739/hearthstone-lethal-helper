@@ -259,7 +259,7 @@ _CTHUN_DECISION_SEEDS = tuple(range(8))
 
 
 def _apply_cthun_choose_one(
-    t, f, *, mult=1, enemy_shield=False, rng=None, card=None, **kw,
+    t, f, *, mult=1, enemy_shield=False, rng=None, card=None, allowed=None, **kw,
 ) -> SpellApplyResult:
     """选择一个克苏恩技能：比较愤怒 / 领域 / 凝视的「直伤 + 之后场面打脸」，取最高者。
 
@@ -282,6 +282,8 @@ def _apply_cthun_choose_one(
 
     best_name, best_score = None, -1.0
     for _label, name in _CTHUN_CHOICES:
+        if allowed is not None and name not in allowed:
+            continue
         if name == "_apply_cthun_wrath":
             samples = [score_once(name, random.Random(s)) for s in _CTHUN_DECISION_SEEDS]
             score = sum(samples) / len(samples)
@@ -289,6 +291,8 @@ def _apply_cthun_choose_one(
             score = float(score_once(name, None))
         if score > best_score:
             best_name, best_score = name, score
+    if best_name is None:
+        return SpellApplyResult()
     return run(best_name, t, f, rng)
 
 
@@ -306,6 +310,90 @@ def _make_cthun_battlecry(requires_cthun_in_deck: bool):
         return _apply_cthun_choose_one(t, f, mult=mult, card=card, **kw)
 
     return _apply
+
+
+# ---------------------------------------------------------------- 克苏恩，帝国之眼：场上激活技能
+# 日志（2026-12-24 实战）：场上的克苏恩以 zone=PLAY 被「打出」= 激活一项技能（SubOption 选技能）。
+# - 每次激活占用克苏恩一次攻击（NUM_ATTACKS_THIS_TURN +1、EXHAUSTED=1），打出当回合即可激活
+# - 每项技能本局只能用一次：克苏恩带 ACTIVATABLE_MINION_ABILITY_USED_n=1，技能实体带 LITERALLY_UNPLAYABLE=1
+#   n：1 愤怒、2 领域、3 凝视、4 仆从（召嘲讽，不影响斩杀）
+# - 三倍：技能实体（BE_013t1~t4，SETASIDE）带 USE_ALTERNATE_CARD_TEXT=1（卡面换成三倍文字）
+# 保守处理：每回合最多激活一次，且只在克苏恩本回合还没攻击 / 激活过时。
+CTHUN_EYE_IDS = frozenset({"BE_013"})
+_CTHUN_ACTIVATIONS = {
+    1: (("BE_013t1",), "_apply_cthun_wrath"),
+    2: (("BE_013t2",), "_apply_cthun_domain"),
+    3: (("BE_013t3", "BE_013t6"), "_apply_cthun_glare"),
+}
+
+
+def _cthun_ability_entities(gs, player_id: int, token_ids) -> list:
+    return [
+        e for e in list(gs.entities.values())
+        if (e.card_id or "") in token_ids and e.controller == player_id
+    ]
+
+
+def cthun_activation_options(gs, player_id: int, cthun) -> tuple:
+    """返回 (可用技能函数名集合, 是否三倍)。"""
+    allowed = set()
+    tripled = False
+    for n, (token_ids, fn_name) in _CTHUN_ACTIVATIONS.items():
+        if int(cthun.tags.get(f"ACTIVATABLE_MINION_ABILITY_USED_{n}", 0) or 0) == 1:
+            continue
+        ents = _cthun_ability_entities(gs, player_id, token_ids)
+        if any(int(e.tags.get("LITERALLY_UNPLAYABLE", 0) or 0) == 1 for e in ents):
+            continue
+        allowed.add(fn_name)
+    all_tokens = ("BE_013t1", "BE_013t2", "BE_013t3", "BE_013t4")
+    for e in _cthun_ability_entities(gs, player_id, all_tokens):
+        if int(e.tags.get("USE_ALTERNATE_CARD_TEXT", 0) or 0) == 1:
+            tripled = True
+    return allowed, tripled
+
+
+def _cthun_can_activate(cthun) -> bool:
+    t = cthun.tags
+    if (t.get("ZONE") or getattr(cthun, "zone", None)) != "PLAY":
+        return False
+    if int(getattr(cthun, "current_health", 1) or 0) <= 0:
+        return False
+    if int(t.get("SILENCED", 0) or 0) == 1 or int(t.get("FROZEN", 0) or 0) == 1:
+        return False
+    return int(t.get("NUM_ATTACKS_THIS_TURN", 0) or 0) == 0
+
+
+def _apply_cthun_activation(t, f, *, mult=1, card=None, gs=None, player_id=None, **kw):
+    if card is None or gs is None or player_id is None:
+        return SpellApplyResult()
+    allowed, tripled = cthun_activation_options(gs, player_id, card)
+    if not allowed:
+        return SpellApplyResult()
+    # 激活占用克苏恩本回合的攻击
+    for u in f:
+        if u.get("kind") == "minion" and u.get("entity_id") == card.entity_id:
+            u["attacks_left"] = max(0, int(u.get("attacks_left", 0) or 0) - 1)
+    m = max(int(mult), 1) * (3 if tripled else 1)
+    return _apply_cthun_choose_one(
+        t, f, mult=m, card=card, allowed=allowed, gs=gs, player_id=player_id, **kw,
+    )
+
+
+CTHUN_ACTIVATION_DEF = BoardSpellDef(
+    tuple(sorted(CTHUN_EYE_IDS)), 0, "克苏恩技能", _apply_cthun_activation, uses_random=True,
+)
+
+
+def board_cthun_activation_plays(gs, player_id: int, available_mana: int) -> list:
+    """场上可激活的克苏恩，帝国之眼（0 费）。"""
+    out = []
+    for e in gs.get_board(player_id):
+        if (e.card_id or "") not in CTHUN_EYE_IDS or not _cthun_can_activate(e):
+            continue
+        allowed, _tripled = cthun_activation_options(gs, player_id, e)
+        if allowed:
+            out.append((e, CTHUN_ACTIVATION_DEF, 0))
+    return out
 
 
 def _apply_watch_over(

@@ -26,6 +26,8 @@ class EtKind(str, Enum):
     RANDOM_SPLIT_ENEMIES = "random_split_enemies"
     # 仅随机敌方随从：永不计入打脸（如窜逃的黑翼龙）
     RANDOM_ENEMY_MINION = "random_enemy_minion"
+    # 对一个随机敌人（英雄或随从）造成 amount 点伤害（如炎魔之王拉格纳罗斯）
+    RANDOM_ENEMY_HIT = "random_enemy_hit"
     SUMMON_ATTACK = "summon_attack"
     SUMMON_ATTACK_RANDOM = "summon_attack_random"
     SUMMON_ATTACK_MULTI = "summon_attack_multi"
@@ -136,6 +138,12 @@ def cannoneer_shots_per_fire(
 
 
 END_TURN_BY_CARD: Dict[str, EndTurnDef] = {
+    "EX1_298": EndTurnDef(
+        EtKind.RANDOM_ENEMY_HIT, amount=8, uses_random=True, name="炎魔之王拉格纳罗斯",
+    ),
+    "CORE_EX1_298": EndTurnDef(
+        EtKind.RANDOM_ENEMY_HIT, amount=8, uses_random=True, name="炎魔之王拉格纳罗斯",
+    ),
     "TOY_647": EndTurnDef(  # 8费 12/12
         EtKind.ALL_ENEMIES_DAMAGE, amount=3,
         requires_dormant=True, name="玛瑟里顿",
@@ -759,6 +767,11 @@ def _apply_end_turn_def(
     if defn.kind == EtKind.RANDOM_ENEMY_MINION:
         # 文本为「敌方随从」：无溢出、不选英雄，场攻贡献恒为 0
         return 0
+    if defn.kind == EtKind.RANDOM_ENEMY_HIT:
+        # 随机一个敌人（英雄 + 所有存活随从，无视嘲讽），与「召唤并随机攻击」同一套结算
+        return _summon_attack_random_face(
+            defn.amount, enemy_board, defender_shield, rng=rng,
+        )
     if defn.kind == EtKind.SUMMON_ATTACK:
         return _summon_attack_face(defn.summon_atk, enemy_board, defender_shield)
     if defn.kind == EtKind.SUMMON_ATTACK_RANDOM:

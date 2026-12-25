@@ -61,3 +61,61 @@ def test_spawn_of_cthun_needs_powered_up():
     # 不发光（克苏恩不在初始牌库）：只有 2/2 身材，嘲讽挡住，不能斩
     face, prob, note = _lethal(_board("BE_014", 4, 2, 2, powered=False))
     assert face < 6 and prob == 0.0, (face, prob, note)
+
+
+def _eye_board(opp_hp: int, *, taunt=True, tripled=False, used=(), attacked=False):
+    """场上刚打出的克苏恩，帝国之眼（本回合不能攻击）+ 技能实体（SETASIDE）。"""
+    gs = GameState()
+    gs.local_player_id = 1
+    gs.opponent_player_id = 2
+    gs.active_player_id = 1
+    gs.in_game = True
+    _hero(gs, 1, 1, mana=0)
+    _hero(gs, 2, 2)
+    gs.get_entity(2).damage = 30 - opp_hp
+    m = _minion(gs, 10, 1, 6, 6, card_id="M66")
+    m.tags["NUM_TURNS_IN_PLAY"] = 1
+    if taunt:
+        _minion(gs, 20, 2, 3, 5, taunt=True, card_id="T35")
+    eye = _minion(gs, 40, 1, 12, 12, card_id="BE_013")
+    eye.tags["NUM_TURNS_IN_PLAY"] = 0
+    if attacked:
+        eye.tags["NUM_ATTACKS_THIS_TURN"] = 1
+    for n in used:
+        eye.tags[f"ACTIVATABLE_MINION_ABILITY_USED_{n}"] = 1
+    for i, cid in enumerate(("BE_013t1", "BE_013t2", "BE_013t3", "BE_013t4")):
+        e = gs.get_entity(50 + i)
+        e.card_id = cid
+        e.cardtype = "SPELL"
+        e.controller = 1
+        e.zone = "SETASIDE"
+        e.tags["ZONE"] = "SETASIDE"
+        if tripled:
+            e.tags["USE_ALTERNATE_CARD_TEXT"] = 1
+        if (i + 1) in used:
+            e.tags["LITERALLY_UNPLAYABLE"] = 1
+    return gs
+
+
+def test_cthun_eye_glare_activation_clears_taunt():
+    face, prob, note = _lethal(_eye_board(6))
+    assert face >= 6 and prob >= 0.95, (face, prob, note)
+
+
+def test_cthun_eye_no_activation_after_attacking():
+    face, prob, note = _lethal(_eye_board(6, attacked=True))
+    assert prob == 0.0, (face, prob, note)
+
+
+def test_cthun_eye_used_glare_not_offered():
+    # 凝视(3) 用过了：剩愤怒（随机 7，可能打不死嘲讽）和领域，不能稳斩
+    face, prob, note = _lethal(_eye_board(6, used=(3,)))
+    assert prob < 0.95, (face, prob, note)
+
+
+def test_cthun_eye_tripled_wrath_goes_face():
+    # 三倍愤怒：21 点随机分配；对方无随从时全部打脸。场上 6/6 + 21 > 20
+    face, prob, note = _lethal(_eye_board(27, taunt=False, tripled=True))
+    assert face >= 27 and prob >= 0.95, (face, prob, note)
+    face, prob, note = _lethal(_eye_board(27, taunt=False, tripled=False))
+    assert prob == 0.0, (face, prob, note)

@@ -205,3 +205,45 @@ def test_festering_devourer_destroys_taunt():
     card.tags["BATTLECRY"] = 1
     face, prob = _lethal(gs)
     assert face >= 5 and prob >= 0.95, (face, prob)
+
+
+def test_ragnaros_end_turn_random_enemy_hit():
+    gs = _gs(8, mana=8)
+    _hand_minion(gs, 30, 1, 8, 8, 8, card_id="CORE_EX1_298")
+    face, prob = _lethal(gs)
+    assert face >= 8 and prob >= 0.95, (face, prob)  # 没有敌方随从：必定打脸
+
+    gs = _gs(8, mana=8)
+    _minion(gs, 20, 2, 1, 3, card_id="E13")
+    _hand_minion(gs, 30, 1, 8, 8, 8, card_id="CORE_EX1_298")
+    face, prob = _lethal(gs)
+    assert 0.3 <= prob <= 0.7, (face, prob)  # 英雄 / 随从二选一
+
+
+def test_long_arm_gains_attack_per_hand_card():
+    # 对方 5 血嘲讽挡路、英雄 5 血；场上 5/5。长臂执法者 1 攻 + 手里还剩 4 张 = 5 攻突袭打掉嘲讽
+    gs = _gs(5, mana=5)
+    _ready(gs, 10, 5, 5)
+    _minion(gs, 20, 2, 1, 5, taunt=True, card_id="T15")
+    _hand_minion(gs, 30, 1, 1, 5, 5, card_id="WW_342", rush=True)
+    for i in range(4):
+        _hand_spell(gs, 31 + i, 1, "TSC_COIN1_X", 99)
+    face, prob = _lethal(gs)
+    assert face >= 5 and prob >= 0.95, (face, prob)
+
+
+def test_beastkeeper_needs_four_attack_minion():
+    # 3/3 突袭 +2/+2 → 5 攻打掉 5 血嘲讽（场上 5/5 满足条件）
+    gs = _gs(5, mana=3)
+    _ready(gs, 10, 5, 5)
+    _minion(gs, 20, 2, 1, 5, taunt=True, card_id="T15")
+    _hand_minion(gs, 30, 1, 3, 3, 3, card_id="TTN_080", rush=True)
+    face, prob = _lethal(gs)
+    assert face >= 5 and prob >= 0.95, (face, prob)
+    # 场上只有 3/3：不满足条件，3 攻突袭打不掉 5 血嘲讽
+    gs = _gs(3, mana=3)
+    _ready(gs, 10, 3, 3)
+    _minion(gs, 20, 2, 1, 5, taunt=True, card_id="T15")
+    _hand_minion(gs, 30, 1, 3, 3, 3, card_id="TTN_080", rush=True)
+    face, prob = _lethal(gs)
+    assert prob == 0.0, (face, prob)

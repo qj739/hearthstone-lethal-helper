@@ -521,6 +521,46 @@ def _bc_destroy_enemy(t, f, *, mult=1, enemy_shield=False, body=None, **kw):
     return _spec("destroy_enemy")(t, f, mult=mult, enemy_shield=enemy_shield, **kw)
 
 
+# ---------------------------------------------------------------- 条件加攻的突袭随从
+def _hand_stats(card, default_atk: int, default_hp: int):
+    from .board_damage import hand_minion_attack, hand_minion_health
+
+    if card is None:
+        return default_atk, default_hp
+    return int(hand_minion_attack(card) or default_atk), int(hand_minion_health(card) or default_hp)
+
+
+def _rush_long_arm(t, f, *, mult=1, card=None, gs=None, player_id=None, **_kw):
+    """长臂执法者：突袭、吸血；战吼：你每有一张手牌，便获得 +1 攻。
+
+    按回合开始时手牌数减去自己（先打出它即可达到）；本回合新拿到的牌不计。
+    """
+    from .rush_p0 import _summon_rush_fighter
+
+    atk, hp = _hand_stats(card, 1, 5)
+    hand_left = 0
+    if gs is not None and player_id is not None:
+        hand_left = max(0, len(gs.get_hand(player_id)) - 1)
+    m = max(int(mult), 1)
+    _summon_rush_fighter(f, (atk + hand_left) * m, hp * m, "WW_342", lifesteal=True)
+    return SpellApplyResult()
+
+
+def _rush_beastkeeper(t, f, *, mult=1, card=None, **_kw):
+    """神秘动物饲养员：突袭；战吼：如果你控制攻击力 ≥4 的随从，获得 +2/+2（按模拟到此刻的场面判断）。"""
+    from .rush_p0 import _summon_rush_fighter
+
+    atk, hp = _hand_stats(card, 3, 3)
+    strong = any(
+        u.get("kind") == "minion" and int(u.get("health", 0) or 0) > 0 and int(u.get("atk", 0) or 0) >= 4
+        for u in f
+    )
+    bonus = 2 if strong else 0
+    m = max(int(mult), 1)
+    _summon_rush_fighter(f, (atk + bonus) * m, (hp + bonus) * m, "TTN_080")
+    return SpellApplyResult()
+
+
 # ---------------------------------------------------------------- 地标
 def _loc_silvermoon_past(t, f, *, mult=1, enemy_shield=False, rng=None, **_kw):
     """过去的银月城：随机对一个敌方随从造成 5 点伤害。"""
@@ -607,9 +647,9 @@ _BATTLECRIES = [
     ("BE_781t12", 7, "腐臭吞噬者", _bc(_bc_destroy_enemy), False),
 ]
 
-# 突袭身材（本回合可攻击随从解嘲）；条件加成不计，宁可少算
+# 突袭身材（本回合可攻击随从解嘲）；长臂执法者 / 神秘动物饲养员另有条件加攻实现（见上）
 _RUSH_IDS = [
-    "WW_002", "WW_342", "TTN_733", "TTN_080", "VAC_412", "TTN_832", "WW_420", "TTN_087",
+    "WW_002", "TTN_733", "VAC_412", "TTN_832", "WW_420", "TTN_087",
     "WW_382", "WW_406", "WORK_025", "TTN_727", "TTN_459", "YOG_500", "DEEP_012", "VAC_923",
 ]
 
@@ -637,6 +677,12 @@ def register_arena_gap_2026_12() -> None:
         cname = zh.get(cid) or name
         _register_bc(BoardSpellDef((cid,), cost, cname, fn, uses_random=uses_random))
         _log("战吼", cid, cname, "arena_2026_12")
+    from .rush_board import _register_rush
+
+    for cid, fn in (("WW_342", _rush_long_arm), ("TTN_080", _rush_beastkeeper)):
+        cname = zh.get(cid) or cid
+        _register_rush(BoardSpellDef((cid,), int(cards.get(cid, {}).get("cost", 0) or 0), cname, fn))
+        _log("突袭", cid, cname, "arena_2026_12 条件加攻")
     _register_rush_cards(_RUSH_IDS, cards, zh)
     _register_weapons(_WEAPON_IDS, cards, zh)
     cid = "VAC_425"

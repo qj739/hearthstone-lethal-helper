@@ -6,10 +6,12 @@
 from __future__ import annotations
 
 import re
+from copy import deepcopy
 from typing import Dict, List
 
 from .arena_season_bulk import (
     _SpellSpec,
+    _summon_bc_body,
     _load_cards,
     _card_text,
     _register_spells,
@@ -28,6 +30,7 @@ from .spell_board import (
     BoardSpellDef,
     SpellApplyResult,
     _apply_all_enemies_damage,
+    _apply_best_minion_damage,
     _apply_buff_to_spell_target,
     _apply_optimal_single_target_damage,
     _apply_random_enemy_hits,
@@ -230,6 +233,79 @@ def _apply_cthun_domain(t, f, *, mult=1, **_kw) -> SpellApplyResult:
             bonus_atk=bonus_atk, bonus_health=bonus_hp,
         )
     return SpellApplyResult()
+
+
+def _apply_cthun_glare(
+    t, f, *, mult=1, enemy_shield=False, card=None, **_kw,
+) -> SpellApplyResult:
+    """克苏恩的凝视：吸血，对一个敌方随从造成 5 点伤害（斩杀取解嘲后场面打脸最高的目标）。"""
+    return _apply_best_minion_damage(
+        t, f, 5 * max(int(mult), 1),
+        enemy_shield=enemy_shield, self_lifesteal=True, card=card,
+    )
+
+
+# 「选择一个克苏恩技能」可选的技能。克苏恩的仆从（召两个 2/3 嘲讽）本回合不能攻击、
+# 不影响斩杀，按约定不实现（见 docs/TODO.md）。
+_CTHUN_CHOICES = (
+    ("愤怒", "_apply_cthun_wrath"),
+    ("领域", "_apply_cthun_domain"),
+    ("凝视", "_apply_cthun_glare"),
+)
+
+
+# 随机技能（愤怒）做选择时用这几个固定种子取平均分，近似期望值
+_CTHUN_DECISION_SEEDS = tuple(range(8))
+
+
+def _apply_cthun_choose_one(
+    t, f, *, mult=1, enemy_shield=False, rng=None, card=None, **kw,
+) -> SpellApplyResult:
+    """选择一个克苏恩技能：比较愤怒 / 领域 / 凝视的「直伤 + 之后场面打脸」，取最高者。
+
+    先决定、再掷骰：玩家选技能时还看不到愤怒的随机结果。所以选择阶段愤怒按固定种子取
+    平均分（不消耗本次试验的 rng），选定后再用本次试验的 rng 真正结算一次。
+    """
+    import random
+
+    from .combat_sim import project_board_face_after_spell
+
+    def run(name, ts, fs, r):
+        fn = globals()[name]
+        return fn(ts, fs, mult=mult, enemy_shield=enemy_shield, rng=r, card=card, **kw)
+
+    def score_once(name, r) -> int:
+        ts, fs = deepcopy(t), deepcopy(f)
+        res = run(name, ts, fs, r)
+        face = int(res.direct_face_damage or 0) + int(res.battlecry_face_damage or 0)
+        return face + (project_board_face_after_spell(ts, fs, enemy_shield) or 0)
+
+    best_name, best_score = None, -1.0
+    for _label, name in _CTHUN_CHOICES:
+        if name == "_apply_cthun_wrath":
+            samples = [score_once(name, random.Random(s)) for s in _CTHUN_DECISION_SEEDS]
+            score = sum(samples) / len(samples)
+        else:
+            score = float(score_once(name, None))
+        if score > best_score:
+            best_name, best_score = name, score
+    return run(best_name, t, f, rng)
+
+
+def _make_cthun_battlecry(requires_cthun_in_deck: bool):
+    """克苏恩的子嗣 / 滑行者巨怪：先上身材（本回合不能攻击），再选择一个克苏恩技能。
+
+    子嗣需要「克苏恩在初始牌库中」：日志里满足时手牌带 POWERED_UP=1（发光），
+    不发光就只上身材——看不到牌库，不能默认生效，否则会误报斩杀。
+    """
+
+    def _apply(t, f, *, mult=1, card=None, **kw):
+        _summon_bc_body(f, card, mult=mult)
+        if requires_cthun_in_deck and not hand_effect_active(card):
+            return SpellApplyResult()
+        return _apply_cthun_choose_one(t, f, mult=mult, card=card, **kw)
+
+    return _apply
 
 
 def _apply_watch_over(
@@ -435,6 +511,7 @@ def _register_custom_spells(zh: dict, cards: dict) -> None:
         (("BE_730",), 2, "发条群猪", _apply_clockwork_boars, False),
         (("BE_013t1",), 0, "克苏恩的愤怒", _apply_cthun_wrath, True),
         (("BE_013t2",), 2, "克苏恩的领域", _apply_cthun_domain, False),
+        (("BE_013t3", "BE_013t6"), 0, "克苏恩的凝视", _apply_cthun_glare, False),
         (("BE_778",), 6, "凌空守望", _apply_watch_over, True),
         (("BE_086",), 4, "污亵", _apply_blasphemy, False),
     ]
@@ -456,6 +533,9 @@ def _register_custom_battlecries(zh: dict, cards: dict) -> None:
         ("BE_303", 5, "灼拳智者", _apply_scorchfist_scholar, False, "powered_all_enemies_4"),
         ("BE_171", 4, "威能恐魔", _apply_primus_of_power, False, "powered_summon_copy"),
         ("BE_151", 5, "库区守卫", _apply_vaultkeeper, False, "adjacent_+2/+2"),
+        # 选择一个克苏恩技能（愤怒含随机，走 MC）；子嗣需克苏恩在初始牌库（手牌发光）
+        ("BE_014", 4, "克苏恩的子嗣", _make_cthun_battlecry(True), True, "cthun_choose_one_if_powered"),
+        ("BE_204", 6, "滑行者巨怪", _make_cthun_battlecry(False), True, "cthun_choose_one"),
     ]
     for cid, default_cost, default_name, fn, uses_random, impl in specs:
         cname = zh.get(cid) or cards.get(cid, {}).get("name") or default_name

@@ -1786,7 +1786,8 @@ def test_shadeleaf_bottle_prefers_deterministic_over_random_spell():
     _hero_power(gs, 69, 1, "HERO_10bp", cost=1)
     _minion(gs, 20, 1, 2, 3, card_id="GDB_874")
     _minion(gs, 21, 1, 4, 4, card_id="TOY_312")
-    _minion(gs, 30, 2, 2, 6, taunt=True, card_id="WORK_023")
+    # 普通 2/6 嘲讽（原用合金顾问 WORK_023：它受伤会 +3 护甲，现已建模，会改变最优线）
+    _minion(gs, 30, 2, 2, 6, taunt=True, card_id="T26")
     bottle = _hand_spell(gs, 40, 1, "WW_393t", 1)
     bottle.tags["TAG_SCRIPT_DATA_NUM_1"] = 8
     _hand_spell(gs, 41, 1, "TIME_433", 3)

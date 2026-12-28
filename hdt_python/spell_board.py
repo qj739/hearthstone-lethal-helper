@@ -331,7 +331,13 @@ def _apply_damage(
         amount -= 1
         if amount <= 0:
             return 0
+    from .board_damage import cap_hit_damage
+    from .deathrattle import note_enemy_minion_damaged
+
+    amount = cap_hit_damage(unit, amount)
     unit["health"] -= amount
+    if taunts is not None and any(u is unit for u in taunts):
+        note_enemy_minion_damaged(unit, taunts)
     if was_alive and unit.get("health", 0) <= 0 and taunts is not None and fighters is not None:
         resolve_minion_death(unit, taunts, fighters)
     return 0
@@ -620,6 +626,39 @@ def forced_spell_target(card: Optional["Entity"]) -> Optional[int]:
     return plan.targets[eid]
 
 
+def forced_friendly_fighter_index(card: Optional["Entity"], fighters: List[dict]) -> Optional[int]:
+    """方案指定这张牌打我方某个随从时（对账：日志里实际点了自己的随从），返回它在 fighters 的下标。"""
+    plan = _SPELL_TARGET_PLAN.get()
+    if plan is None:
+        return None
+    if card is None:
+        card = _CURRENT_STEP_CARD.get()
+    eid = getattr(card, "entity_id", None) if card is not None else None
+    if eid is None or eid not in plan.targets:
+        return None
+    tid = plan.targets[eid]
+    for i, u in enumerate(fighters):
+        if u.get("kind") == "minion" and u.get("entity_id") == tid and int(u.get("health", 0) or 0) > 0:
+            plan.used.add(eid)
+            return i
+    return None
+
+
+def _step_is_minion_battlecry(card: Optional["Entity"] = None) -> bool:
+    """当前结算的是随从（战吼）：扰魔只挡法术 / 英雄技能，战吼仍可指定扰魔随从。"""
+    if card is None:
+        card = _CURRENT_STEP_CARD.get()
+    if card is None:
+        return False
+    if getattr(card, "is_minion", False):
+        return True
+    return str(getattr(card, "cardtype", "") or "").upper() == "MINION"
+
+
+def _untargetable(t: dict, card: Optional["Entity"] = None) -> bool:
+    return bool(t.get("spell_immune")) and not _step_is_minion_battlecry(card)
+
+
 def _iter_spell_minion_target_indices(
     taunts: List[dict],
     *,
@@ -640,7 +679,7 @@ def _iter_spell_minion_target_indices(
                 t.get("entity_id") == forced
                 and t.get("health", 0) > 0
                 and t.get("kind") != "hero"
-                and not t.get("spell_immune")
+                and not _untargetable(t, card)
             ):
                 return [i]
         return []
@@ -653,7 +692,7 @@ def _iter_spell_minion_target_indices(
         for i, t in enumerate(taunts):
             if t.get("health", 0) <= 0 or t.get("kind") == "hero":
                 continue
-            if not t.get("taunt") or t.get("spell_immune"):
+            if not t.get("taunt") or _untargetable(t, card):
                 continue
             out.append(i)
         return out
@@ -663,7 +702,7 @@ def _iter_spell_minion_target_indices(
     for i, t in enumerate(taunts):
         if t.get("health", 0) <= 0 or t.get("kind") == "hero":
             continue
-        if t.get("spell_immune"):
+        if _untargetable(t, card):
             continue
         out.append(i)
     return out
@@ -685,11 +724,11 @@ def _lethal_target_enemy_minions(
             return []
         return [
             t for t in _living_enemy_board_minions(taunts)
-            if not t.get("spell_immune")
+            if not _untargetable(t, card)
         ]
     return [
         t for t in _living_enemy_board_minions(taunts)
-        if t.get("taunt") and not t.get("spell_immune")
+        if t.get("taunt") and not _untargetable(t, card)
     ]
 
 
@@ -991,6 +1030,9 @@ def _apply_damage_to_unit(
         face = apply_divine_shield_to_hits([amount], enemy_shield)
         unit["shield"] = False
         return 0, face, 0
+    from .board_damage import cap_hit_damage
+
+    amount = cap_hit_damage(unit, amount)
     dealt = _damage_dealt_preview(unit, amount)
     heal = _apply_damage(unit, amount, taunts=taunts, fighters=fighters)
     return heal, 0, dealt
@@ -1715,6 +1757,12 @@ def _apply_best_minion_damage(
     amount = max(damage, 0)
     if amount <= 0:
         return SpellApplyResult()
+    own_idx = forced_friendly_fighter_index(card, fighters)
+    if own_idx is not None:
+        _apply_damage_to_unit(
+            fighters[own_idx], amount, taunts=taunts, fighters=fighters, enemy_shield=enemy_shield,
+        )
+        return SpellApplyResult()
 
     def _maybe_on_kill(fs: List[dict], target: dict, was_alive: bool) -> None:
         if not was_alive or target.get("health", 0) > 0:
@@ -2212,6 +2260,52 @@ def _fire_spell_card_ids() -> frozenset[str]:
         c["id"] for c in data
         if c.get("type") == "SPELL" and c.get("spellSchool") == "FIRE"
     )
+
+
+@lru_cache(maxsize=1)
+def _shadow_spell_card_ids() -> frozenset[str]:
+    path = resource_path("json", "cards.json")
+    if not path.exists():
+        return frozenset()
+    data = json.loads(path.read_text(encoding="utf-8"))
+    return frozenset(
+        c["id"] for c in data
+        if c.get("type") == "SPELL" and c.get("spellSchool") == "SHADOW"
+    )
+
+
+def card_id_is_shadow_spell(card_id: str) -> bool:
+    if not card_id:
+        return False
+    ids = _shadow_spell_card_ids()
+    return card_id in ids or ("CORE_" + card_id) in ids or (
+        card_id.startswith("CORE_") and card_id[5:] in ids
+    )
+
+
+# 古言术：笞（BE_223）留下的「抽笞精华」：你使用的下一张暗影法术会再随机对一个敌人造成 3 点伤害
+LASHING_ESSENCE_ENCHANT_IDS = frozenset({"BE_223e"})
+LASHING_WORD_IDS = frozenset({"BE_223"})
+
+
+def lashing_essence_count(gs: Optional["GameState"], player_id: Optional[int]) -> int:
+    """未触发的抽笞精华数量（附魔挂在玩家实体或英雄上）。"""
+    if gs is None or player_id is None:
+        return 0
+    hero = gs.get_hero(player_id) if hasattr(gs, "get_hero") else None
+    owners = {eid for eid, pid in (getattr(gs, "player_ids", {}) or {}).items() if pid == player_id}
+    if hero is not None:
+        owners.add(hero.entity_id)
+    n = 0
+    for e in list((getattr(gs, "entities", None) or {}).values()):
+        if (e.card_id or "") not in LASHING_ESSENCE_ENCHANT_IDS:
+            continue
+        zone = e.tags.get("ZONE") or getattr(e, "zone", None)
+        if zone not in (None, "PLAY"):
+            continue
+        if int(e.tags.get("ATTACHED", 0) or 0) in owners:
+            n += 1
+    return n
 
 
 def _card_id_is_fire_spell(card_id: str) -> bool:
@@ -3382,6 +3476,26 @@ def _board_spellburst_pending_counts(
     return hostile, manasaber, devourer
 
 
+CONSTELLAR_IDS = frozenset({"GDB_860"})  # 辰鳞星圣：法术迸发，攻击力翻倍
+
+
+def _board_constellar_spellburst_ids(gs: Optional["GameState"], player_id: Optional[int]) -> List[int]:
+    if gs is None or player_id is None:
+        return []
+    if not hasattr(gs, "get_board"):
+        return []
+    return [
+        e.entity_id for e in gs.get_board(player_id)
+        if (e.card_id or "") in CONSTELLAR_IDS and _entity_spellburst_ready(e)
+    ]
+
+
+def _apply_constellar_spellburst(fighters: List[dict], eids: List[int]) -> None:
+    for f in fighters:
+        if f.get("kind") == "minion" and f.get("entity_id") in eids and f.get("health", 0) > 0:
+            f["atk"] = int(f.get("atk", 0) or 0) * 2
+
+
 def _is_rush_minion_step(defn: BoardSpellDef, card: Optional["Entity"]) -> bool:
     from .rush_board import BOARD_RUSH
 
@@ -3892,6 +4006,7 @@ def apply_spell_sequence_with_meta(
     next_turn_preview: bool = False,
     inline_hero_power_used: bool = False,
     assume_friendly_minion_died: bool = False,
+    single_play: bool = False,
 ) -> Tuple[SpellApplyResult, Optional[int], Optional[int]]:
     """apply_spell_sequence 并返回 (结果, 我方剩余有效生命, 剩余法力)。"""
     return _apply_spell_sequence_impl(
@@ -3903,6 +4018,7 @@ def apply_spell_sequence_with_meta(
         next_turn_preview=next_turn_preview,
         inline_hero_power_used=inline_hero_power_used,
         assume_friendly_minion_died=assume_friendly_minion_died,
+        single_play=single_play,
     )
 
 
@@ -3922,6 +4038,7 @@ def _apply_spell_sequence_impl(
     next_turn_preview: bool = False,
     inline_hero_power_used: bool = False,
     assume_friendly_minion_died: bool = False,
+    single_play: bool = False,
 ) -> Tuple[SpellApplyResult, Optional[int], Optional[int]]:
     total = SpellApplyResult()
     roll = rng if rng is not None else random.Random(0)
@@ -3935,6 +4052,8 @@ def _apply_spell_sequence_impl(
         manasaber_spellburst_pending,
         devourer_spellburst_pending,
     ) = _board_spellburst_pending_counts(gs, player_id)
+    constellar_spellburst_eids = _board_constellar_spellburst_ids(gs, player_id)
+    lashing_echo_pending = lashing_essence_count(gs, player_id)
     from .battlecry_board import tyrande_double_spells_remaining
     from .arcane_flow import (
         trigger_arcane_flow_recombine_on_play,
@@ -3962,8 +4081,9 @@ def _apply_spell_sequence_impl(
                 hero_damaged_this_turn = True
                 break
 
-    while idx < len(seq) or pending:
-        if pending:
+    # single_play：只结算序列里的这一张（对账用），不连喝饮品、不接着打衍生手牌
+    while idx < len(seq) or (pending and not single_play):
+        if pending and not single_play:
             defn, cost, card = pending.pop(0)
         else:
             defn, cost, card = seq[idx]
@@ -4022,6 +4142,27 @@ def _apply_spell_sequence_impl(
                         sb = _apply_devourer_spellburst(fighters, mult=spell_mult)
                         _merge_spell_result(total, sb)
                     devourer_spellburst_pending = 0
+
+                if constellar_spellburst_eids and get_board_spell_def(_step_card_id(defn, card)):
+                    _apply_constellar_spellburst(fighters, constellar_spellburst_eids)
+                    constellar_spellburst_eids = []
+
+                step_cid = _step_card_id(defn, current_card)
+                if lashing_echo_pending > 0 and card_id_is_shadow_spell(step_cid):
+                    lash = get_board_spell_def("BE_223")
+                    if lash is not None:
+                        for _ in range(lashing_echo_pending):
+                            try:
+                                echo = lash.apply(
+                                    taunts, fighters, mult=spell_mult, enemy_shield=enemy_shield,
+                                    rng=roll, gs=gs, player_id=player_id, spell_power=spell_power,
+                                )
+                            except Exception:
+                                echo = SpellApplyResult()
+                            _merge_spell_result(total, echo)
+                    lashing_echo_pending = 0
+                if step_cid in LASHING_WORD_IDS:
+                    lashing_echo_pending += 1
 
                 step_token = _CURRENT_STEP_CARD.set(current_card)
                 try:
@@ -4140,7 +4281,7 @@ def _apply_spell_sequence_impl(
                             ),
                         ))
 
-                if res.drinks_after > 0 and (hp is None or hp > 0):
+                if res.drinks_after > 0 and not single_play and (hp is None or hp > 0):
                     if hp is not None and res.self_hero_damage > 0 and hp <= res.self_hero_damage:
                         break
                     cid = _spell_card_id(current_card) or (defn.card_ids[0] if defn.card_ids else "")

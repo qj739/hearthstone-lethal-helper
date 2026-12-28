@@ -1584,3 +1584,14 @@ def build_player_board(
         player_id=player_id,
         game_state=game_state,
     )
+
+
+# 「每次只能受到 1 点伤害」的随从（龙族美餐）
+ONE_DAMAGE_AT_A_TIME_IDS = frozenset({"VAC_527"})
+
+
+def cap_hit_damage(unit: dict, amount: int) -> int:
+    """单次伤害上限：龙族美餐每次最多受到 1 点伤害（攻击、反击、法术都算一次）。"""
+    if amount > 1 and str(unit.get("card_id") or "") in ONE_DAMAGE_AT_A_TIME_IDS:
+        return 1
+    return amount

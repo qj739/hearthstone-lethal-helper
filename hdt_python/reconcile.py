@@ -115,6 +115,12 @@ class ActionReconciler:
         if _GS_PREFIX in raw and "CREATE_GAME" in raw.split(_GS_PREFIX, 1)[1][:40]:
             self.reset_game()
         self._game_lines.append(raw if raw.endswith("\n") else raw + "\n")
+        if "GameState.DebugPrintEntityChoices()" in raw and "ChoiceType=TARGET" in raw:
+            # 结算中途再选一个目标（如混乱吞噬先点友方、再选敌方）：开始时不知道第二个目标，结果不可比
+            watching = self.pending if self.pending is not None else self._awaiting
+            if watching is not None:
+                watching["second_target"] = True
+            return
         if _GS_PREFIX not in raw:
             return
         body = raw.split(_GS_PREFIX, 1)[1].strip()
@@ -211,6 +217,9 @@ class ActionReconciler:
         self.pending = pending
 
     def _note_nested_block(self, body: str, pending: Dict[str, Any]) -> None:
+        if "TriggerKeyword=CRAFT" in body:
+            # 拼装随从（如滑行者巨怪）死后触发拼装特效：效果不固定，不计入对账
+            pending["crafted"] = True
         em = _BLOCK_ENTITY_RE.search(body)
         if not em:
             return
@@ -262,6 +271,10 @@ class ActionReconciler:
             return "unmodeled"
         if getattr(defn, "uses_random", False):
             return "random"
+        from .spell_board import card_id_is_shadow_spell, lashing_essence_count
+
+        if lashing_essence_count(gs, local) > 0 and card_id_is_shadow_spell(actor.card_id or ""):
+            return "random"  # 古言术：笞的回响会随机打一个敌人
 
         target = pending["target_eid"]
         plan: Optional[SpellTargetPlan] = None
@@ -273,6 +286,9 @@ class ActionReconciler:
                 plan, enemy_target = SpellTargetPlan({actor.entity_id: SPELL_TARGET_FACE}), True
             elif gs.is_entity_controlled_by(tent, opp):
                 plan, enemy_target = SpellTargetPlan({actor.entity_id: target}), True
+            elif tent is not None and gs.is_entity_controlled_by(tent, local):
+                # 点了我方随从（增益 / 也可能是伤害法术打自己）：让支持的效果落在这个随从上
+                plan = SpellTargetPlan({actor.entity_id: target})
 
         fighters, enemy, shield = self._sim_inputs()
         pending["pre_reborn_used"] = self._reborn_used_ids(fighters, enemy)
@@ -280,7 +296,7 @@ class ActionReconciler:
             res, _hp, _mana = apply_spell_sequence_with_meta(
                 enemy, fighters, [(defn, cost, actor)],
                 spell_mult=spell_effect_multiplier(gs, local), enemy_shield=shield,
-                gs=gs, player_id=local, hero_hp=None, mana_budget=None,
+                gs=gs, player_id=local, hero_hp=None, mana_budget=None, single_play=True,
             )
         if enemy_target and plan is not None and actor.entity_id not in plan.used:
             return "target_not_forced"  # 这张牌的选目标逻辑还不支持指定目标，结果不可比
@@ -346,6 +362,10 @@ class ActionReconciler:
 
         # 溢出伤害：对手剩余血量就这么多，已斩杀时多出的伤害不算错
         face = min(int(face), max(0, int(before["opp_hero_eff_hp"])))
+        # 对手亡语 / 受伤触发的护甲与回血（莫尔葛熔魔、冰雕、晶石魔像、合金顾问等）
+        from .deathrattle import sim_armor_gain, sim_hero_heal
+
+        face -= sim_armor_gain(enemy) + self.checker._cap_opponent_heal(sim_hero_heal(enemy))
         enemy_hp = {}
         alive = {t.get("entity_id"): t for t in enemy if t.get("entity_id") is not None}
         for eid in before["enemy"]:
@@ -453,13 +473,23 @@ class ActionReconciler:
         if pending["secret_triggered"]:
             self._skip(pending, "secret")
             return
+        if pending.get("second_target"):
+            self._skip(pending, "target_not_forced")
+            return
+        if pending.get("crafted") or self._crafted_minion_died(pending):
+            self._skip(pending, "crafted")
+            return
         self._actor_eid = pending["actor_eid"]
         before = dict(pending["before"])
         before["_to_be_destroyed"] = pending["to_be_destroyed"]
         actual = self._observe(before)
         if pending["kind"] == "ATTACK" and "attacker_health" in pending["pred"]:
             ent = self.gs.entities.get(pending["actor_eid"])
-            alive = ent is not None and (ent.zone or ent.tags.get("ZONE")) == "PLAY"
+            alive = (
+                ent is not None and (ent.zone or ent.tags.get("ZONE")) == "PLAY"
+                and pending["actor_eid"] not in pending["to_be_destroyed"]
+                and int(ent.tags.get("TO_BE_DESTROYED", 0) or 0) != 1
+            )
             actual["attacker_health"] = max(0, int(ent.current_health)) if alive else 0
         diffs = self._diff(pending, pending["pred"], actual)
         counter = self._card_counter(pending["card_id"])
@@ -478,6 +508,18 @@ class ActionReconciler:
             counter["mismatched"] += 1
             self.stats["mismatched"] += 1
         self._report(pending, actual, diffs)
+
+    def _crafted_minion_died(self, pending: Dict[str, Any]) -> bool:
+        """死掉的随从是拼装产物（CRAFTABLE_OUTPUT_POWER）：亡语被拼装改过、效果不固定，不对账。"""
+        before = pending["before"]
+        for eid in list(before["enemy"]) + list(before["friendly"]):
+            ent = self.gs.entities.get(int(eid))
+            if ent is None or int(ent.tags.get("CRAFTABLE_OUTPUT_POWER", 0) or 0) != 1:
+                continue
+            dead = (ent.zone or ent.tags.get("ZONE")) != "PLAY" or int(eid) in pending["to_be_destroyed"]
+            if dead:
+                return True
+        return False
 
     def _diff(self, pending, pred, actual) -> List[Dict[str, Any]]:
         from .board_damage import card_display_name_zh

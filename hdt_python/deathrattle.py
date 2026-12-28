@@ -25,6 +25,8 @@ class DrKind(str, Enum):
     ENEMY_HERO_HEAL = "enemy_hero_heal"
     # 所有其他随从（双方）陷入沉睡：本回合不能攻击（日志：CANT_ATTACK=1）。英雄 / 武器不受影响
     SLEEP_OTHER_MINIONS = "sleep_other_minions"
+    # 随机消灭一个敌方（从死者视角）随从：黑曜石雕像
+    DESTROY_RANDOM_ATTACKER = "destroy_random_attacker"
 
 
 @dataclass(frozen=True)
@@ -101,6 +103,11 @@ DEATHRATTLE_BY_CARD: Dict[str, DeathrattleDef] = {
     # 亡语护甲
     "SW_068": DeathrattleDef(DrKind.ENEMY_ARMOR, amount=8),
     "CORE_SW_068": DeathrattleDef(DrKind.ENEMY_ARMOR, amount=8),
+    # 冰雕（冷酷严冬一次清 4 个：对手 +16 护甲，2026-12 实战）
+    "VAC_305t": DeathrattleDef(DrKind.ENEMY_ARMOR, amount=4),
+    # 硬壳甲虫
+    "LOOT_413": DeathrattleDef(DrKind.ENEMY_ARMOR, amount=3),
+    "CORE_LOOT_413": DeathrattleDef(DrKind.ENEMY_ARMOR, amount=3),
     # 亡语回血（抬高斩杀有效血）
     # 预言师：亡语为己方英雄恢复生命（对局日志为 6，与 6/6 基础攻一致）
     "JAIL_912": DeathrattleDef(DrKind.ENEMY_HERO_HEAL, amount=6),
@@ -109,6 +116,10 @@ DEATHRATTLE_BY_CARD: Dict[str, DeathrattleDef] = {
     "CORE_BAR_310": DeathrattleDef(DrKind.ENEMY_HERO_HEAL, amount=8),
     # 癫狂的医生
     "GIL_118": DeathrattleDef(DrKind.ENEMY_HERO_HEAL, amount=8),
+    # 晶石魔像（BE_861）的亡语是拼装效果（卡面「&」），实战有时回 3 血有时不回：不建模，对账跳过拼装触发
+    # 黑曜石雕像：亡语随机消灭一个敌方随从（即我方随从）
+    "ICC_214": DeathrattleDef(DrKind.DESTROY_RANDOM_ATTACKER),
+    "CORE_ICC_214": DeathrattleDef(DrKind.DESTROY_RANDOM_ATTACKER),
     # 甲龙：2 只 3/3 野兽各随机攻击一次（简化，不留场）
     "DINO_422": DeathrattleDef(
         DrKind.SUMMON_ATTACK_ATTACKERS,
@@ -321,8 +332,16 @@ def resolve_minion_death(
     from .reborn import try_reborn_revive
     from .board_damage import revoke_team_spirit_aura
 
-    if try_reborn_revive(dead):
-        return DeathrattleResult()
+    from .reborn import can_reborn_revive
+
+    if can_reborn_revive(dead):
+        # 复生随从死亡时亡语照样触发（晶石魔像：回血 → 复生 → 再死再回血），然后再复生
+        res = on_minion_died(
+            dead, enemy_board, fighters,
+            enemy_shield=enemy_shield, rng=rng,
+        )
+        try_reborn_revive(dead)
+        return res
     # 光环随从无亡语也会走这里；须在 early-return 的亡语表之前撤销
     revoke_team_spirit_aura(dead, fighters)
     return on_minion_died(
@@ -355,7 +374,8 @@ def on_minion_died(
     r = _rng(rng)
     result = DeathrattleResult()
     kind = effect.kind
-    friendly = bool(dead.get("stolen_turn"))
+    # friendly：死者是我方随从（被偷来的 / 本来就在 fighters 里），亡语效果朝对手结算
+    friendly = bool(dead.get("stolen_turn")) or any(f is dead for f in fighters)
 
     if kind == DrKind.SLEEP_OTHER_MINIONS:
         for f in fighters:
@@ -557,6 +577,18 @@ def on_minion_died(
                 fighters=fighters, enemy_shield=enemy_shield, rng=r, result=result,
             )
 
+    elif kind == DrKind.DESTROY_RANDOM_ATTACKER:
+        units = (
+            _living_enemy_minions(enemy_board) if friendly
+            else _living_attacker_minions(fighters)
+        )
+        if units:
+            result.uses_random = True
+            victim = r.choice(units)
+            victim["health"] = 0
+            victim["attacks_left"] = 0
+            on_minion_died(victim, enemy_board, fighters, enemy_shield=enemy_shield, rng=r)
+
     elif kind == DrKind.ENEMY_ARMOR and not friendly:
         gain = max(effect.amount, 0)
         meta = _ensure_sim_meta(enemy_board)
@@ -585,3 +617,16 @@ def remove_dead_fighters(fighters: List[dict]) -> None:
         f for f in fighters
         if f.get("health", 0) > 0 and (f.get("attacks_left", 0) > 0 or f.get("kind") == "weapon")
     ]
+
+
+# 受到伤害就获得护甲的敌方随从（合金顾问：每当本随从受到伤害，获得 3 点护甲）
+ARMOR_ON_DAMAGE: Dict[str, int] = {"WORK_023": 3}
+
+
+def note_enemy_minion_damaged(unit: dict, enemy_board: Optional[List[dict]]) -> None:
+    """敌方随从实际受到伤害后（圣盾挡掉不算）结算受伤触发：目前只有加护甲。"""
+    gain = ARMOR_ON_DAMAGE.get(str(unit.get("card_id") or ""), 0)
+    if gain <= 0 or enemy_board is None or unit.get("stolen_turn"):
+        return
+    meta = _ensure_sim_meta(enemy_board)
+    meta["armor"] = int(meta.get("armor", 0) or 0) + gain

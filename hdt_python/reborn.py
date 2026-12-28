@@ -64,6 +64,16 @@ def entity_reborn_flags(
     return True, entity_reborn_full_health(gs, entity), max_hp
 
 
+def can_reborn_revive(unit: dict) -> bool:
+    """已死且还有未用的复生（不改状态）。"""
+    return (
+        unit.get("health", 0) <= 0
+        and unit.get("kind") != "hero"
+        and bool(unit.get("reborn"))
+        and not unit.get("reborn_used")
+    )
+
+
 def try_reborn_revive(unit: dict) -> bool:
     """
     随从因伤害死亡时尝试复生；成功则原地复活并返回 True。

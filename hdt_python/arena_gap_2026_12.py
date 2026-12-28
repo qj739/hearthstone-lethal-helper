@@ -35,6 +35,7 @@ from .spell_board import (
     _register,
     _remove_dead_taunts,
     _summon_friendly_fighter,
+    forced_friendly_fighter_index,
     hand_effect_active,
     scaled_spell_damage as _sd,
     unit_is_undead,
@@ -59,13 +60,19 @@ def _hit_enemy_minion(unit: dict, amount: int, t: List[dict], f: List[dict]) -> 
     """对敌方随从造成伤害（圣盾挡一次），死亡时结算亡语。"""
     if amount <= 0 or int(unit.get("health", 0) or 0) <= 0:
         return
+    if unit.get("dormant"):
+        return
     if unit.get("shield"):
         unit["shield"] = False
         return
-    unit["health"] = int(unit.get("health", 0) or 0) - amount
+    from .board_damage import cap_hit_damage
+    from .deathrattle import note_enemy_minion_damaged, resolve_minion_death
+
+    unit["health"] = int(unit.get("health", 0) or 0) - cap_hit_damage(unit, amount)
+    note_enemy_minion_damaged(unit, t)
     if unit["health"] <= 0:
         unit["health"] = 0
-        on_minion_died(unit, t, f)
+        resolve_minion_death(unit, t, f)  # 先复生判定，亡语照样触发
 
 
 def _hit_friendly_minion(unit: dict, amount: int) -> None:
@@ -94,8 +101,10 @@ def _best_buff_index(f: List[dict], keep: Optional[Callable[[dict], bool]] = Non
     return best_i
 
 
-def _buff_best(f: List[dict], atk: int, hp: int, keep=None) -> None:
-    i = _best_buff_index(f, keep)
+def _buff_best(f: List[dict], atk: int, hp: int, keep=None, card=None) -> None:
+    i = forced_friendly_fighter_index(card, f)
+    if i is None:
+        i = _best_buff_index(f, keep)
     if i is not None:
         _apply_buff_to_spell_target(f, ("fighter", i, f[i]), bonus_atk=atk, bonus_health=hp)
 
@@ -337,7 +346,7 @@ def _apply_guardians_might(t, f, *, mult=1, enemy_shield=False, **_kw):
 def _apply_buff_spell(atk: int, hp: int, keep=None) -> Callable:
     def _fn(t, f, *, mult=1, **_kw):
         m = max(int(mult), 1)
-        _buff_best(f, atk * m, hp * m, keep)
+        _buff_best(f, atk * m, hp * m, keep, card=_kw.get("card"))
         return SpellApplyResult()
     return _fn
 
@@ -394,6 +403,30 @@ def _apply_trial_of_fire(t, f, *, mult=1, **_kw):
     for _ in range(5 * max(int(mult), 1)):
         _summon_friendly_fighter(f, 1, 1, rush=True, card_id="TTN_470t")
     return SpellApplyResult()
+
+
+def _apply_floating_lessons(t, f, *, mult=1, card=None, **_kw):
+    """漂浮教程：使一个随从（及手牌里随机一张）获得等同于本牌法力值消耗两倍的属性值。"""
+    cost = 1
+    if card is not None:
+        tags = getattr(card, "tags", {}) or {}
+        raw = tags.get("COST")
+        if raw is None:
+            raw = getattr(card, "cost", None)
+        if raw is not None:
+            cost = max(int(raw or 0), 0)
+    n = 2 * cost * max(int(mult), 1)
+    if n > 0:
+        _buff_best(f, n, n, card=card)
+    return SpellApplyResult()
+
+
+def _apply_wound_prey(t, f, *, mult=1, **kw):
+    """击伤猎物：造成 1 点伤害，召唤一只 1/1 突袭鬣狗。"""
+    res = _spec("face_direct", 1)(t, f, mult=mult, **kw)
+    for _ in range(max(int(mult), 1)):
+        _summon_friendly_fighter(f, 1, 1, rush=True, card_id="BAR_035t")
+    return res
 
 
 def _apply_hero_attack(n: int) -> Callable:
@@ -485,6 +518,9 @@ def _apply_radiant_glyph(t, f, *, mult=1, gs=None, **_kw):
         )
 
     k = max(range(len(row)), key=gain)
+    own_idx = forced_friendly_fighter_index(_kw.get("card"), f)
+    if own_idx is not None:
+        k = next((j for j, (i, _u) in enumerate(row) if i == own_idx), k)
     for i, u in row[max(0, k - 1):k + 2]:
         _apply_buff_to_spell_target(f, ("fighter", i, f[i]), bonus_atk=1 * m, bonus_health=2 * m)
     return SpellApplyResult()
@@ -530,6 +566,30 @@ def _bc_blood_fiend(t, f, *, mult=1, body=None, gs=None, player_id=None, **_kw):
         for u in _alive_friendly_minions(f):
             if u is not body:
                 _hit_friendly_minion(u, 1)
+        _remove_dead_taunts(t)
+    return SpellApplyResult()
+
+
+def _apply_corpse_defile(t, f, *, mult=1, gs=None, player_id=None, **_kw):
+    """邪爆：引爆一份残骸，对所有随从造成 1 点伤害；如果有随从存活，重复（每次再耗一份残骸）。
+
+    原先只算一轮（2026-12 对账：实际把双方随从全部炸光）。
+    """
+    from .spell_board import player_corpses
+
+    corpses = player_corpses(gs, player_id) if gs is not None and player_id is not None else 0
+    left = max(0, int(corpses))
+    dmg = max(int(mult), 1)
+    for _ in range(40):
+        if left <= 0:
+            break
+        if not _alive_enemy_minions(t) and not _alive_friendly_minions(f):
+            break
+        left -= 1
+        for u in list(_alive_enemy_minions(t)):
+            _hit_enemy_minion(u, dmg, t, f)
+        for u in _alive_friendly_minions(f):
+            _hit_friendly_minion(u, dmg)
         _remove_dead_taunts(t)
     return SpellApplyResult()
 
@@ -658,9 +718,12 @@ _SPELLS = [
     (("WORK_005",), 4, "快刀快递", _apply_weapon_buff(2), False, None),
     (("EX1_409",), 1, "升级！", _apply_upgrade, False, None),
     (("TTN_470",), 7, "火焰试炼", _apply_trial_of_fire, False, None),
+    (("BAR_801", "CORE_BAR_801"), 1, "击伤猎物", _apply_wound_prey, False, None),
+    (("BE_094",), 1, "漂浮教程", _apply_floating_lessons, False, None),
     # 玩家反馈（2026-12-28）：经典牌进了竞技场卡池
     (("EX1_279", "CORE_EX1_279", "VAN_EX1_279"), 10, "炎爆术", _spec("face_direct", 10), False, None),
     (("EX1_408", "VAN_EX1_408"), 4, "致死打击", _apply_mortal_strike, False, None),
+    (("CORE_RLK_035", "RLK_035"), 5, "邪爆", _apply_corpse_defile, False, None),
     # 实战日志里出现、未建模且影响斩杀的牌
     (("WW_368",), 3, "耕地轮作", _apply_crop_rotation, False, None),
     (("WORK_017t",), 2, "吉尔尼斯宣传单", _apply_gilneas_flyer, False, None),
@@ -724,6 +787,14 @@ def register_arena_gap_2026_12() -> None:
         (cid,), int(cards.get(cid, {}).get("cost", 4) or 4), cname, _loc_land_end, uses_random=True,
     ))
     _log("地标", cid, cname, "arena_2026_12")
+    # 奥迪尔隔离区：随机召唤一个 5 费随从（可能带冲锋 / 突袭），斩杀不计；标记随机，对账跳过
+    cid = "BE_780"
+    cname = zh.get(cid) or "奥迪尔隔离区"
+    _register_location(BoardSpellDef(
+        (cid,), int(cards.get(cid, {}).get("cost", 3) or 3), cname,
+        lambda *_a, **_k: SpellApplyResult(), uses_random=True,
+    ))
+    _log("地标", cid, cname, "arena_2026_12 随机召唤不计")
     cid = "TIME_810"
     cname = zh.get(cid) or "过去的银月城"
     _register_location(BoardSpellDef(

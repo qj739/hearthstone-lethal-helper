@@ -5944,7 +5944,9 @@ class LethalChecker:
 
         from .secret_attack_board import crusader_strike_attack, apply_crusader_buff_after_strike
 
-        strike_atk = crusader_strike_attack(fighter)
+        from .board_damage import cap_hit_damage
+
+        strike_atk = cap_hit_damage(taunt, crusader_strike_attack(fighter))
         if taunt.get("shield"):
             taunt["shield"] = False
             damage_dealt = 0
@@ -5957,6 +5959,8 @@ class LethalChecker:
         # 反击：被攻击的随从总会对攻击者造成等同其攻击力的伤害——即使它的圣盾挡掉了这次攻击
         # （旧逻辑只在「我方打出了伤害」时才反击，攻击圣盾随从的攻击者会被错误地当成没受伤）
         counter = int(taunt.get("atk", 0) or 0)
+        if fighter.get("kind") == "minion":
+            counter = cap_hit_damage(fighter, counter)
         counter_dealt = 0  # 反击实际造成的伤害（圣盾 / 免疫挡掉则为 0）
         if counter > 0:
             if fighter.get("shield"):
@@ -6026,7 +6030,12 @@ class LethalChecker:
         from .rush_combat import after_hero_attack, after_minion_attack
 
         was_alive = target.get("health", 0) > 0
+        hp_before = int(target.get("health", 0) or 0)
         heal = self._apply_single_attack_core(fighter, target)
+        if enemy_board is not None and int(target.get("health", 0) or 0) < hp_before:
+            from .deathrattle import note_enemy_minion_damaged
+
+            note_enemy_minion_damaged(target, enemy_board)
 
         if (
             fighter.get("kind") in ("weapon", "hero")

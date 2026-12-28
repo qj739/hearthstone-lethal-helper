@@ -677,6 +677,9 @@ class PowerLogParser(LogWatcher):
         self._TASKLIST_SKIP_TAGS = frozenset({"DAMAGE", "ARMOR", "ZONE", "ATK", "HEALTH"})
         # 英雄：自上次 DAMAGE 变化以来 ARMOR 是否被日志改过（见 DAMAGE 分支的护甲清零判断）
         self._armor_changed_since_damage: Dict[int, bool] = {}
+        # 时光回溯（RESET_GAME）时被收回的场上实体：之后 FULL_ENTITY Updating 会完整重发标签，
+        # 需先丢弃回溯前时间线的标签（如上一次随机到的扰魔 / 圣盾 / 伤害）
+        self._rewound_eids: set = set()
         self.lines_processed = 0
         self._last_create_game_line = -100000
         self._game_end_emitted = False
@@ -760,6 +763,7 @@ class PowerLogParser(LogWatcher):
             self._pending_transform_eids.clear()
             self._transform_preserve_ntp.clear()
             self._armor_changed_since_damage.clear()
+            self._rewound_eids.clear()
             self._full_entity_is_updating = False
             self._full_entity_bracket_zone = None
             if self._live_mode:
@@ -870,6 +874,7 @@ class PowerLogParser(LogWatcher):
                 continue
             if not (ent.is_minion or ent.is_weapon or entity_cardtype(ent) == "LOCATION"):
                 continue
+            self._rewound_eids.add(eid)
             ent.zone = "SETASIDE"
             ent.tags["ZONE"] = 6
             ent.tags.pop("ZONE_POSITION", None)
@@ -1049,6 +1054,13 @@ class PowerLogParser(LogWatcher):
 
         if eid:
             entity = self.game_state.get_entity(eid)
+            if (
+                self._full_entity_is_updating
+                and not self._from_power_tasklist
+                and eid in self._rewound_eids
+            ):
+                self._rewound_eids.discard(eid)
+                entity.reset_for_new_card(card_id or entity.card_id)
             if card_id:
                 if entity.card_id != card_id:
                     entity.reset_for_new_card(card_id)

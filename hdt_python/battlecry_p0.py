@@ -269,20 +269,21 @@ def _bounce_all_enemy_minions(taunts: List[dict]) -> None:
 
 
 def _destroy_all_other_minions(taunts: List[dict], fighters: List[dict]) -> None:
+    # 休眠随从不受任何效果影响（不会被消灭 / 沉默）
     for t in list(taunts):
-        if t.get("health", 0) > 0 and t.get("kind") != "hero":
+        if t.get("health", 0) > 0 and t.get("kind") != "hero" and not t.get("dormant"):
             _destroy_enemy_minion(t, taunts, fighters)
     for f in list(fighters):
-        if f.get("kind") == "minion" and f.get("health", 0) > 0:
+        if f.get("kind") == "minion" and f.get("health", 0) > 0 and not f.get("dormant"):
             _destroy_friendly_minion(f)
 
 
 def _silence_destroy_all_other(taunts: List[dict], fighters: List[dict]) -> None:
     for t in taunts:
-        if t.get("health", 0) > 0 and t.get("kind") != "hero":
+        if t.get("health", 0) > 0 and t.get("kind") != "hero" and not t.get("dormant"):
             _strip_enemy_minion_keywords(t)
     for f in fighters:
-        if f.get("kind") == "minion" and f.get("health", 0) > 0:
+        if f.get("kind") == "minion" and f.get("health", 0) > 0 and not f.get("dormant"):
             _strip_enemy_minion_keywords(f)
     _destroy_all_other_minions(taunts, fighters)
 

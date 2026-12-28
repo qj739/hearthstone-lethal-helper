@@ -358,3 +358,30 @@ def test_unmodeled_card_skipped():
     rec.on_line(END)
     rec.flush()
     assert rec.stats["skip:unmodeled"] == 1 and rec.stats["checked"] == 0
+
+
+def test_full_game_log_saved_at_game_end(tmp_path):
+    """报告时日志只存到当时；对局结束要用完整日志覆盖，才能看到结局（打没打死、剩几血）。"""
+    gs = _gs()
+    _hand_spell(gs, 30, 1, "CS2_029", 4)
+    rec = _rec(gs, tmp_path)
+    rec.on_line(GS + "CREATE_GAME \n")
+    rec.on_line(_play(30, "CS2_029", OPP_HERO))
+    gs.get_entity(2).damage = 4
+    rec.on_line(END)
+    rec.flush()
+    logs = list(tmp_path.glob("recon_game_*.log"))
+    assert len(logs) == 1
+    assert "PLAYSTATE value=WON" not in logs[0].read_text(encoding="utf-8")
+    rec.on_line(GS + "TAG_CHANGE Entity=LocalPlayer#0001 tag=PLAYSTATE value=WON \n")
+    rec.save_full_game_log()  # 对局结束
+    assert "PLAYSTATE value=WON" in logs[0].read_text(encoding="utf-8")
+
+
+def test_no_game_log_written_without_reports(tmp_path):
+    gs = _gs()
+    rec = _rec(gs, tmp_path)
+    rec.on_line(GS + "CREATE_GAME \n")
+    rec.on_line(GS + "TAG_CHANGE Entity=GameEntity tag=TURN value=3 \n")
+    assert rec.save_full_game_log() is None
+    assert not list(tmp_path.glob("recon_game_*.log"))

@@ -90,6 +90,8 @@ class ActionReconciler:
         self._game_lines: List[str] = []
         self._game_stamp = _new_game_stamp()
         self._seq = 0
+        # 本局是否写过对账报告：是则对局结束时再存一次完整日志（报告时只存到当时为止）
+        self._game_reported = False
         self._actor_eid: Optional[int] = None
         # 动作块已结束、等待紧随其后的 DEATHS 块结算完再比较
         self._awaiting: Optional[Dict[str, Any]] = None
@@ -98,6 +100,8 @@ class ActionReconciler:
     # ------------------------------------------------------------------ 输入
     def reset_game(self) -> None:
         self.flush()
+        self.save_full_game_log()
+        self._game_reported = False
         self.depth = 0
         self.pending = None
         self._awaiting = None
@@ -580,6 +584,7 @@ class ActionReconciler:
         out_dir = self.report_dir()
         self._seq += 1
         game_log = self._save_game_log(out_dir)
+        self._game_reported = True
         record["game_log"] = str(game_log) if game_log else ""
         path = out_dir / f"recon_{self._game_stamp}_{self._seq:03d}.json"
         while path.exists():  # 双保险：重名就往后编号，绝不覆盖已有报告
@@ -631,6 +636,19 @@ class ActionReconciler:
         row["last_seen"] = record["created_at"]
         index[sig] = row
         idx_path.write_text(json.dumps(index, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    def save_full_game_log(self) -> Optional[Path]:
+        """对局结束：本局写过对账报告的话，用完整日志覆盖 recon_game_*.log。
+
+        报告触发时只存到「最后一个不一致动作」为止，之后发生了什么（打没打死、还剩几血）都没有，
+        回溯误报 / 漏斩时无法核实（2026-12-28 排查 12/27 时空之爪一局时发现）。
+        """
+        if not self._write_reports or not self._game_reported:
+            return None
+        try:
+            return self._save_game_log(self.report_dir())
+        except OSError:
+            return None
 
     def flush_stats(self) -> Optional[Path]:
         """把本次累计的逐卡统计并入 recon_stats.json（checked / mismatched / skip:*）。"""

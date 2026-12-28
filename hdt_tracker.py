@@ -402,6 +402,7 @@ class HearthstoneTracker:
         if self.reconciler is not None:
             try:
                 self.reconciler.flush()  # 最后一个动作可能还在等死亡结算
+                self.reconciler.save_full_game_log()  # 有对账报告的局：存完整日志（含结局）
                 print(f"[对账] 本局：{self.reconciler.summary()}")
                 self.reconciler.flush_stats()
                 self.reconciler.stats.clear()

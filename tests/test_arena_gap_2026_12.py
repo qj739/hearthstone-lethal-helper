@@ -247,3 +247,78 @@ def test_beastkeeper_needs_four_attack_minion():
     _hand_minion(gs, 30, 1, 3, 3, 3, card_id="TTN_080", rush=True)
     face, prob = _lethal(gs)
     assert prob == 0.0, (face, prob)
+
+
+# ---------------------------------------------------------------- 玩家反馈 2026-12-28
+def test_pyroblast():
+    gs = _gs(10, mana=10)
+    _hand_spell(gs, 30, 1, "CORE_EX1_279", 10)
+    face, prob = _lethal(gs)
+    assert face >= 10 and prob >= 0.95, (face, prob)
+
+
+def test_mortal_strike_6_when_low_health():
+    gs = _gs(6, mana=4)
+    gs.get_entity(1).damage = 18  # 我方 12 血
+    _hand_spell(gs, 30, 1, "EX1_408", 4)
+    face, prob = _lethal(gs)
+    assert face >= 6 and prob >= 0.95, (face, prob)
+    gs = _gs(6, mana=4)  # 我方 30 血：只有 4
+    _hand_spell(gs, 30, 1, "EX1_408", 4)
+    face, prob = _lethal(gs)
+    assert prob == 0.0, (face, prob)
+
+
+def _blood_fiend(corpses: int):
+    gs = _gs(5, mana=4)
+    gs.get_entity(1).tags["CORPSES"] = corpses
+    _ready(gs, 10, 5, 5)
+    _minion(gs, 20, 2, 1, 4, taunt=True, card_id="T14")
+    card = _hand_minion(gs, 30, 1, 4, 4, 4, card_id="BE_283")
+    card.tags["BATTLECRY"] = 1
+    return _lethal(gs)
+
+
+def test_blood_fiend_spends_up_to_four_corpses():
+    face, prob = _blood_fiend(4)  # 4 次全场 1 点：4 血嘲讽死，我方 5/5 剩 1 血打脸 5
+    assert face >= 5 and prob >= 0.95, (face, prob)
+    face, prob = _blood_fiend(1)  # 只有 1 份残骸：嘲讽剩 3 血，挡住
+    assert prob == 0.0, (face, prob)
+
+
+def _mograine_aura(gs, eid, player_eid):
+    e = gs.get_entity(eid)
+    e.cardtype = "ENCHANTMENT"
+    e.card_id = "RLK_706e3"
+    e.controller = 1
+    e.zone = "PLAY"
+    e.tags.update({"ZONE": "PLAY", "ATTACHED": player_eid, "CARDTYPE": "ENCHANTMENT"})
+
+
+def test_mograine_aura_on_player_entity_after_death():
+    gs = _gs(3, mana=0)
+    gs.player_ids[50] = 1
+    _mograine_aura(gs, 60, 50)  # 实战：附魔挂在玩家实体上，莫格莱尼本体已死
+    face, prob = _lethal(gs)
+    assert face >= 3 and prob >= 0.95, (face, prob)
+
+
+def test_mograine_played_from_hand_counts_this_turn():
+    gs = _gs(3, mana=7)
+    card = _hand_minion(gs, 30, 1, 7, 7, 7, card_id="RLK_706")
+    card.tags["BATTLECRY"] = 1
+    face, prob = _lethal(gs)
+    assert face >= 3 and prob >= 0.95, (face, prob)
+
+
+def test_mograine_body_and_aura_not_double_counted_but_auras_stack():
+    gs = _gs(4, mana=0)
+    gs.player_ids[50] = 1
+    m = _minion(gs, 40, 1, 7, 7, card_id="RLK_706")
+    m.tags["NUM_TURNS_IN_PLAY"] = 0  # 刚打出，不能攻击
+    _mograine_aura(gs, 60, 50)
+    face, prob = _lethal(gs)
+    assert prob == 0.0, (face, prob)  # 只有 3，不是 6
+    _mograine_aura(gs, 61, 50)  # 第二个莫格莱尼的战吼：叠加到 6
+    face, prob = _lethal(gs)
+    assert face >= 4 and prob >= 0.95, (face, prob)

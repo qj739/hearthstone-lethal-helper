@@ -552,7 +552,17 @@ def test_mograine_end_turn():
     _hero(gs, 2, 2)
     _minion_db(gs, 10, 1, "RLK_706", can_attack=False)
 
-    face, _ = end_turn_face_damage(_board_entities(gs, 1), [], False)
+    # 效果来自战吼留下的附魔 RLK_706e3（实战挂在玩家实体上）；没有附魔的本体（如被复活的）不触发
+    face, _ = end_turn_face_damage(_board_entities(gs, 1), [], False, game_state=gs, player_id=1)
+    assert face == 0, f"body without battlecry aura: expected 0, got {face}"
+
+    gs.player_ids[50] = 1
+    aura = gs.get_entity(60)
+    aura.cardtype = "ENCHANTMENT"
+    aura.card_id = "RLK_706e3"
+    aura.controller = 1
+    aura.tags.update({"ZONE": "PLAY", "ATTACHED": 50, "CARDTYPE": "ENCHANTMENT"})
+    face, _ = end_turn_face_damage(_board_entities(gs, 1), [], False, game_state=gs, player_id=1)
     assert face == 3, f"expected 3, got {face}"
     print("OK mograine +3", face)
 

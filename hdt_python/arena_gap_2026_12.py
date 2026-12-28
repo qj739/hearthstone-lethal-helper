@@ -515,6 +515,35 @@ def _apply_gilneas_flyer(t, f, *, mult=1, enemy_shield=False, **_kw):
     return _pick_best_enemy_center(t, f, enemy_shield, at)
 
 
+def _bc_blood_fiend(t, f, *, mult=1, body=None, gs=None, player_id=None, **_kw):
+    """鲜血邪魔：消耗最多 4 份残骸，每份对所有其他随从（双方）造成 1 点伤害（一次一次结算，圣盾只挡第一下）。
+
+    原先被自动归成「全场 1 点」，忽略残骸数，清场能力被严重低估（玩家反馈：清场后的斩杀没算）。
+    """
+    from .spell_board import player_corpses
+
+    corpses = player_corpses(gs, player_id) if gs is not None and player_id is not None else 0
+    hits = min(4, max(0, int(corpses)))
+    for _ in range(hits):
+        for u in list(_alive_enemy_minions(t)):
+            _hit_enemy_minion(u, 1, t, f)
+        for u in _alive_friendly_minions(f):
+            if u is not body:
+                _hit_friendly_minion(u, 1)
+        _remove_dead_taunts(t)
+    return SpellApplyResult()
+
+
+def _apply_mortal_strike(t, f, *, mult=1, enemy_shield=False, spell_power=0, gs=None, player_id=None, **kw):
+    """致死打击：造成 4 点伤害；如果你的生命值 ≤12，改为造成 6 点。"""
+    base = 4
+    hero = gs.get_hero(player_id) if gs is not None and player_id is not None else None
+    if hero is not None and int(getattr(hero, "current_health", 99) or 99) <= 12:
+        base = 6
+    return _spec("face_direct", base)(t, f, mult=mult, enemy_shield=enemy_shield,
+                                      spell_power=spell_power, gs=gs, player_id=player_id, **kw)
+
+
 def _bc_destroy_enemy(t, f, *, mult=1, enemy_shield=False, body=None, **kw):
     """腐臭吞噬者：消灭一个敌方随从。"""
     kw.pop("card", None)
@@ -629,6 +658,9 @@ _SPELLS = [
     (("WORK_005",), 4, "快刀快递", _apply_weapon_buff(2), False, None),
     (("EX1_409",), 1, "升级！", _apply_upgrade, False, None),
     (("TTN_470",), 7, "火焰试炼", _apply_trial_of_fire, False, None),
+    # 玩家反馈（2026-12-28）：经典牌进了竞技场卡池
+    (("EX1_279", "CORE_EX1_279", "VAN_EX1_279"), 10, "炎爆术", _spec("face_direct", 10), False, None),
+    (("EX1_408", "VAN_EX1_408"), 4, "致死打击", _apply_mortal_strike, False, None),
     # 实战日志里出现、未建模且影响斩杀的牌
     (("WW_368",), 3, "耕地轮作", _apply_crop_rotation, False, None),
     (("WORK_017t",), 2, "吉尔尼斯宣传单", _apply_gilneas_flyer, False, None),
@@ -643,6 +675,7 @@ _BATTLECRIES = [
     # 条件：手牌发光才满足（握着时施放过法术 / 本局施放过 5 个法术）
     ("WW_407", 2, "焦渴的亡命徒", _bc(_bc_hero_attack(3), powered_only=True), False),
     ("YOG_521", 2, "萨隆铁矿蹒跚者", _bc(_bc_hero_attack(4), powered_only=True), False),
+    ("BE_283", 4, "鲜血邪魔", _bc(_bc_blood_fiend), False),
     ("BE_781t11", 7, "腐臭吞噬者", _bc(_bc_destroy_enemy), False),
     ("BE_781t12", 7, "腐臭吞噬者", _bc(_bc_destroy_enemy), False),
 ]

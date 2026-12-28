@@ -372,26 +372,42 @@ def merge_board_entities_for_end_turn(
 MOGRAINE_AURA_ENCHANT_IDS = frozenset({"RLK_706e3"})
 
 
+def count_mograine_end_turn_auras(
+    game_state: Optional["GameState"],
+    player_id: Optional[int],
+) -> int:
+    """莫格莱尼战吼留下的常驻附魔 RLK_706e3 数量（每个回合结束对对手造成 3 点，可叠加）。
+
+    实战日志（2026-12-26）：附魔挂在**玩家实体**（Player）上，不在英雄上；两处都认。
+    """
+    if game_state is None or player_id is None:
+        return 0
+    hero = game_state.get_hero(player_id)
+    hero_eid = hero.entity_id if hero is not None else None
+    player_eids = {
+        eid for eid, pid in (getattr(game_state, "player_ids", {}) or {}).items() if pid == player_id
+    }
+    n = 0
+    for entity in list(game_state.entities.values()):
+        if (entity.card_id or "") not in MOGRAINE_AURA_ENCHANT_IDS:
+            continue
+        zone = entity.tags.get("ZONE") or getattr(entity, "zone", None)
+        if zone not in (None, "PLAY"):
+            continue
+        attached = int(entity.tags.get("ATTACHED", 0) or 0)
+        if attached and (attached == hero_eid or attached in player_eids):
+            n += 1
+    return n
+
+
 def has_mograine_end_turn_aura(
     game_state: Optional["GameState"],
     player_id: Optional[int],
 ) -> bool:
-    """战吼已触发：英雄附着 RLK_706e3，本体离场后仍每回合结束 +3。"""
-    if game_state is None or player_id is None:
-        return False
-    hero = game_state.get_hero(player_id)
-    if hero is None:
-        return False
-    hero_eid = hero.entity_id
-    for entity in list(game_state.entities.values()):
-        if entity_cardtype(entity) != "ENCHANTMENT":
-            continue
-        cid = entity.card_id or ""
-        if cid not in MOGRAINE_AURA_ENCHANT_IDS:
-            continue
-        if int(entity.tags.get("ATTACHED", 0) or 0) == hero_eid:
-            return True
-    return False
+    return count_mograine_end_turn_auras(game_state, player_id) > 0
+
+
+MOGRAINE_CARD_IDS = frozenset({"RLK_706", "CORE_RLK_706"})
 
 
 def _mograine_on_board(friendly_board_entities: List) -> bool:
@@ -846,6 +862,11 @@ def end_turn_face_damage(
         defn = _resolve_end_turn_def(cid)
         if defn is None:
             continue
+        # 莫格莱尼：效果来自战吼留下的附魔（下面统一按附魔计数）；只有本回合模拟里刚打出的
+        # 莫格莱尼（战吼这回合才生效、附魔还不存在）按本体计 3
+        # （SimEndTurnMinion = 本回合手牌打出的模拟随从；场上已有的本体不计）
+        if cid in MOGRAINE_CARD_IDS and not isinstance(entity, SimEndTurnMinion):
+            continue
         if defn.requires_dormant and not is_dormant(entity):
             continue
         if _skip_for_missing_secret(defn, game_state, player_id):
@@ -880,11 +901,9 @@ def end_turn_face_damage(
         if face > 0:
             notes.append(f"回合结束:{defn.name or entity.card_id}+{face}")
 
-    if (
-        not _mograine_on_board(friendly_board_entities)
-        and has_mograine_end_turn_aura(game_state, player_id)
-    ):
-        face = apply_divine_shield_to_hits([3], defender_shield)
+    n_aura = count_mograine_end_turn_auras(game_state, player_id)
+    if n_aura > 0:
+        face = apply_divine_shield_to_hits([3] * n_aura, defender_shield)
         total += face
         if face > 0:
             notes.append(f"回合结束:莫格莱尼光环+{face}")

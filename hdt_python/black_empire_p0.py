@@ -104,7 +104,6 @@ _BE_SPELL_OVERRIDES: Dict[str, _SpellSpec] = {
 
 _BE_BC_OVERRIDES: Dict[str, _SpellSpec] = {
     # 鲜血邪魔：残骸 AOE → v1 其他随从 1
-    "BE_283": _SpellSpec("all_other_minions", 1, note="残骸叠伤v1×1"),
     # 石头穴居人：对随从 6 伤
     "BE_994": _SpellSpec("minion_direct", 6),
     # 祖拉玛特的仆从：沉默

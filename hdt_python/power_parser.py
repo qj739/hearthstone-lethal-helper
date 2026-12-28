@@ -675,6 +675,8 @@ class PowerLogParser(LogWatcher):
         # 动画没播完时，PowerTaskList 会把已过时的值写回（例：库区守卫已进坟场、亡语使随从变成 5/7，
         # 之后 PowerTaskList 又写回「库区守卫 ZONE=PLAY」「随从 3/5」）。这些标签只认 GameState。
         self._TASKLIST_SKIP_TAGS = frozenset({"DAMAGE", "ARMOR", "ZONE", "ATK", "HEALTH"})
+        # 英雄：自上次 DAMAGE 变化以来 ARMOR 是否被日志改过（见 DAMAGE 分支的护甲清零判断）
+        self._armor_changed_since_damage: Dict[int, bool] = {}
         self.lines_processed = 0
         self._last_create_game_line = -100000
         self._game_end_emitted = False
@@ -757,6 +759,7 @@ class PowerLogParser(LogWatcher):
             self.game_state.begin_new_game()
             self._pending_transform_eids.clear()
             self._transform_preserve_ntp.clear()
+            self._armor_changed_since_damage.clear()
             self._full_entity_is_updating = False
             self._full_entity_bracket_zone = None
             if self._live_mode:
@@ -1490,6 +1493,8 @@ class PowerLogParser(LogWatcher):
             and tag in self._TASKLIST_SKIP_TAGS
         ):
             return
+        if tag == "ARMOR":
+            self._armor_changed_since_damage[entity_id] = True
 
         if (
             tag == "ZONE_POSITION"
@@ -1610,13 +1615,20 @@ class PowerLogParser(LogWatcher):
         elif tag == "DAMAGE" and int_value is not None:
             old_damage = int(entity.damage or 0)
             entity.damage = int_value
-            # 英雄受到生命伤害时若护甲标签仍>0：日志漏了 ARMOR 结算，清掉以免虚高血线漏斩
+            # 英雄受到生命伤害时若护甲标签仍>0：日志漏了 ARMOR 结算，清掉以免虚高血线漏斩。
+            # 但若上次 DAMAGE 之后日志刚改过 ARMOR，说明护甲是新结算的，不能清：
+            # 石头护手「把英雄 5 点生命值转化为护甲」= 先 ARMOR+5 再 DAMAGE+5（实战 2026-12-27，
+            # 旧逻辑把这 5 护甲清掉，对手血线少算 5，误报斩杀）
+            armor_fresh = self._armor_changed_since_damage.get(entity_id, False)
             if (
                 entity.is_hero
                 and int_value > old_damage
                 and int(entity.tags.get("ARMOR", 0) or 0) > 0
+                and not armor_fresh
             ):
                 entity.tags["ARMOR"] = 0
+            if entity.is_hero:
+                self._armor_changed_since_damage[entity_id] = False
             if entity.current_health <= 0 and entity.is_minion:
                 entity.zone = "GRAVEYARD"
                 entity.tags["ZONE"] = 4
@@ -1774,6 +1786,7 @@ class PowerLogParser(LogWatcher):
         self.lines_processed = 0
         self._pending_transform_eids.clear()
         self._transform_preserve_ntp.clear()
+        self._armor_changed_since_damage.clear()
 
     def _replay_last_game(self, all_lines: list) -> int:
         """从最后一场 CREATE_GAME 前缀回放；返回回放起点行号（0-based）。"""

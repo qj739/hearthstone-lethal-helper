@@ -322,3 +322,18 @@ def test_mograine_body_and_aura_not_double_counted_but_auras_stack():
     _mograine_aura(gs, 61, 50)  # 第二个莫格莱尼的战吼：叠加到 6
     face, prob = _lethal(gs)
     assert face >= 4 and prob >= 0.95, (face, prob)
+
+
+def test_sleepy_resident_deathrattle_puts_attackers_to_sleep():
+    """困倦的岛民：嘲讽；亡语：所有其他随从陷入沉睡。实战 2026-12-24 曾误报斩杀。"""
+    gs = _gs(15, mana=0)
+    _ready(gs, 10, 5, 6, card_id="TIME_045").tags["POISONOUS"] = 1
+    _ready(gs, 11, 9, 6)
+    _ready(gs, 12, 6, 5)
+    _minion(gs, 20, 2, 3, 5, taunt=True, card_id="VAC_406")
+    face, prob = _lethal(gs)
+    assert prob == 0.0, (face, prob)
+    # 对照：普通嘲讽就能斩
+    gs.get_entity(20).card_id = "T35"
+    face, prob = _lethal(gs)
+    assert face >= 15 and prob >= 0.95, (face, prob)

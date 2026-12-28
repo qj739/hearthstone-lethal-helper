@@ -23,6 +23,8 @@ class DrKind(str, Enum):
     SUMMON_ATTACK_ATTACKERS = "summon_attack_attackers"
     ENEMY_ARMOR = "enemy_armor"
     ENEMY_HERO_HEAL = "enemy_hero_heal"
+    # 所有其他随从（双方）陷入沉睡：本回合不能攻击（日志：CANT_ATTACK=1）。英雄 / 武器不受影响
+    SLEEP_OTHER_MINIONS = "sleep_other_minions"
 
 
 @dataclass(frozen=True)
@@ -49,6 +51,8 @@ class DeathrattleResult:
 DEATHRATTLE_BY_CARD: Dict[str, DeathrattleDef] = {
     # 已有
     "UNG_022": DeathrattleDef(DrKind.AOE_ALL_MINIONS, amount=1),
+    # 困倦的岛民：嘲讽；亡语：所有其他随从陷入沉睡（实战 2026-12-24：打掉它后我方场攻全部失效，曾误报斩杀）
+    "VAC_406": DeathrattleDef(DrKind.SLEEP_OTHER_MINIONS),
     "CORE_UNG_022": DeathrattleDef(DrKind.AOE_ALL_MINIONS, amount=1),
     # 1. 亡语直伤
     "TOY_642": DeathrattleDef(DrKind.LOWEST_ATTACKER, amount=3),
@@ -352,6 +356,15 @@ def on_minion_died(
     result = DeathrattleResult()
     kind = effect.kind
     friendly = bool(dead.get("stolen_turn"))
+
+    if kind == DrKind.SLEEP_OTHER_MINIONS:
+        for f in fighters:
+            if f is dead or f.get("kind") != "minion" or int(f.get("health", 0) or 0) <= 0:
+                continue
+            f["attacks_left"] = 0
+            f["can_face"] = False
+            f["asleep"] = True
+        return result
 
     if kind == DrKind.AOE_ALL_MINIONS:
         d = effect.amount

@@ -119,3 +119,55 @@ def test_cthun_eye_tripled_wrath_goes_face():
     assert face >= 27 and prob >= 0.95, (face, prob, note)
     face, prob, note = _lethal(_eye_board(27, taunt=False, tripled=False))
     assert prob == 0.0, (face, prob, note)
+
+
+def test_domain_is_random_and_excludes_source():
+    import random
+
+    from hdt_python.black_empire_p0 import _apply_cthun_domain
+
+    picked = set()
+    for seed in range(40):
+        f = [{"kind": "minion", "entity_id": i, "atk": 1, "health": 1, "attacks_left": 1, "can_face": True}
+             for i in (1, 2, 3, 4)]
+        _apply_cthun_domain([], f, mult=1, rng=random.Random(seed), exclude_ids=(4,))
+        buffed = [u["entity_id"] for u in f if u["atk"] == 3]
+        assert len(buffed) == 2 and 4 not in buffed
+        picked.add(tuple(sorted(buffed)))
+    assert len(picked) == 3  # (1,2) (1,3) (2,3) 都出现过：随机
+
+
+def test_domain_without_rng_is_conservative():
+    from hdt_python.black_empire_p0 import _apply_cthun_domain
+
+    f = [
+        {"kind": "minion", "entity_id": 1, "atk": 6, "health": 1, "attacks_left": 2, "can_face": True},
+        {"kind": "minion", "entity_id": 2, "atk": 1, "health": 1, "attacks_left": 0, "can_face": False},
+        {"kind": "minion", "entity_id": 3, "atk": 2, "health": 1, "attacks_left": 0, "can_face": False},
+    ]
+    _apply_cthun_domain([], f, mult=1)
+    assert f[0]["atk"] == 6  # 没有随机源时不假设落到最好的随从上
+
+
+def test_slitherer_domain_lethal_is_about_half_like_real_game():
+    """2026-12-27 实战：场面 21 + 武器 4 = 25 打 30 血，只有领域落到风怒泰坦猛击者上才够。"""
+    gs = GameState()
+    gs.local_player_id = 1
+    gs.opponent_player_id = 2
+    gs.active_player_id = 1
+    gs.in_game = True
+    _hero(gs, 1, 1, mana=6)
+    _hero(gs, 2, 2)
+    for eid, atk, hp, wf in ((10, 6, 1, True), (11, 1, 1, False), (12, 2, 1, False), (13, 6, 6, False)):
+        m = _minion(gs, eid, 1, atk, hp, card_id=f"M{eid}")
+        m.tags["NUM_TURNS_IN_PLAY"] = 2
+        if wf:
+            m.tags["WINDFURY"] = 1
+    # 对方两个非嘲讽随从（愤怒要分摊到它们身上，不如领域）
+    _minion(gs, 20, 2, 2, 3, card_id="E23")
+    _minion(gs, 21, 2, 2, 3, card_id="E23b")
+    gs.get_entity(2).damage = 30 - 27  # 场面 21 打 27 血：只有泰坦 +4 才够（+2 的只够 25）
+    card = _hand_minion(gs, 30, 1, 6, 7, 6, card_id="BE_204")
+    card.tags["BATTLECRY"] = 1
+    face, prob, note = _lethal(gs)
+    assert 0.3 <= prob <= 0.7, (face, prob, note)

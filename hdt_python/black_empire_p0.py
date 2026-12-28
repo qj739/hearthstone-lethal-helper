@@ -212,22 +212,34 @@ def _apply_cthun_wrath(
     )
 
 
-def _apply_cthun_domain(t, f, *, mult=1, **_kw) -> SpellApplyResult:
-    """克苏恩的领域：最多两个友方随从 +2/+3（斩杀取本回合能打脸的）。"""
+def _apply_cthun_domain(
+    t, f, *, mult=1, rng=None, exclude_ids=(), **_kw,
+) -> SpellApplyResult:
+    """克苏恩的领域：**随机**使两个其他友方随从 +2/+3。
+
+    「其他」= 不含技能来源（滑行者巨怪 / 子嗣的身材、场上的克苏恩），由 exclude_ids 传入。
+    - 有 rng（MC 试验）：随机抽两个，与实战一致
+    - 无 rng（确定性路径）：取最差的两个，宁可少算，不误报斩杀
+    实战 2026-12-27：+2/+3 随机落在龙族美餐和迷你机上，没落到风怒的泰坦猛击者，
+    旧逻辑「挑最好的两个」把约 50% 的斩杀显示成了 100%。
+    """
     bonus_atk = 2 * max(int(mult), 1)
     bonus_hp = 3 * max(int(mult), 1)
-    ranked = sorted(
-        (
-            (i, u) for i, u in enumerate(f)
-            if u.get("kind") == "minion" and int(u.get("health", 0) or 0) > 0
-        ),
-        key=lambda item: (
-            1 if int(item[1].get("attacks_left", 0) or 0) > 0 and item[1].get("can_face", True) else 0,
-            int(item[1].get("atk", 0) or 0),
-        ),
-        reverse=True,
-    )
-    for i, _u in ranked[:2]:
+    excluded = {e for e in exclude_ids if e is not None}
+    cands = [
+        i for i, u in enumerate(f)
+        if u.get("kind") == "minion" and int(u.get("health", 0) or 0) > 0
+        and u.get("entity_id") not in excluded and id(u) not in excluded
+    ]
+    if rng is not None:
+        picked = rng.sample(cands, min(2, len(cands)))
+    else:
+        def value(i):
+            u = f[i]
+            left = int(u.get("attacks_left", 0) or 0)
+            return (left if u.get("can_face", True) else 0, left, int(u.get("atk", 0) or 0))
+        picked = sorted(cands, key=value)[:2]
+    for i in picked:
         _apply_buff_to_spell_target(
             f, ("fighter", i, f[i]),
             bonus_atk=bonus_atk, bonus_health=bonus_hp,
@@ -254,7 +266,8 @@ _CTHUN_CHOICES = (
 )
 
 
-# 随机技能（愤怒）做选择时用这几个固定种子取平均分，近似期望值
+# 随机技能（愤怒：随机分配伤害；领域：随机两个随从）做选择时用这几个固定种子取平均分，近似期望值
+_CTHUN_RANDOM_CHOICES = frozenset({"_apply_cthun_wrath", "_apply_cthun_domain"})
 _CTHUN_DECISION_SEEDS = tuple(range(8))
 
 
@@ -284,7 +297,7 @@ def _apply_cthun_choose_one(
     for _label, name in _CTHUN_CHOICES:
         if allowed is not None and name not in allowed:
             continue
-        if name == "_apply_cthun_wrath":
+        if name in _CTHUN_RANDOM_CHOICES:
             samples = [score_once(name, random.Random(s)) for s in _CTHUN_DECISION_SEEDS]
             score = sum(samples) / len(samples)
         else:
@@ -304,10 +317,14 @@ def _make_cthun_battlecry(requires_cthun_in_deck: bool):
     """
 
     def _apply(t, f, *, mult=1, card=None, **kw):
+        before = len(f)
         _summon_bc_body(f, card, mult=mult)
         if requires_cthun_in_deck and not hand_effect_active(card):
             return SpellApplyResult()
-        return _apply_cthun_choose_one(t, f, mult=mult, card=card, **kw)
+        # 领域是「其他」友方随从：排除刚上场的自己
+        body = f[-1] if len(f) > before else None
+        exclude = (body.get("entity_id"),) if body is not None else ()
+        return _apply_cthun_choose_one(t, f, mult=mult, card=card, exclude_ids=exclude, **kw)
 
     return _apply
 
@@ -375,7 +392,8 @@ def _apply_cthun_activation(t, f, *, mult=1, card=None, gs=None, player_id=None,
             u["attacks_left"] = max(0, int(u.get("attacks_left", 0) or 0) - 1)
     m = max(int(mult), 1) * (3 if tripled else 1)
     return _apply_cthun_choose_one(
-        t, f, mult=m, card=card, allowed=allowed, gs=gs, player_id=player_id, **kw,
+        t, f, mult=m, card=card, allowed=allowed, gs=gs, player_id=player_id,
+        exclude_ids=(card.entity_id,), **kw,
     )
 
 
@@ -404,7 +422,7 @@ def _apply_watch_over(
     _merge_spell_result(total, _apply_cthun_wrath(
         t, f, mult=mult, enemy_shield=enemy_shield, rng=rng,
     ))
-    _merge_spell_result(total, _apply_cthun_domain(t, f, mult=mult))
+    _merge_spell_result(total, _apply_cthun_domain(t, f, mult=mult, rng=rng))
     return total
 
 
@@ -598,7 +616,7 @@ def _register_custom_spells(zh: dict, cards: dict) -> None:
         (("BE_554",), 5, "轰炸", _apply_bombardment, True),
         (("BE_730",), 2, "发条群猪", _apply_clockwork_boars, False),
         (("BE_013t1",), 0, "克苏恩的愤怒", _apply_cthun_wrath, True),
-        (("BE_013t2",), 2, "克苏恩的领域", _apply_cthun_domain, False),
+        (("BE_013t2",), 2, "克苏恩的领域", _apply_cthun_domain, True),  # 随机两个随从
         (("BE_013t3", "BE_013t6"), 0, "克苏恩的凝视", _apply_cthun_glare, False),
         (("BE_778",), 6, "凌空守望", _apply_watch_over, True),
         (("BE_086",), 4, "污亵", _apply_blasphemy, False),

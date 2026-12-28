@@ -3717,12 +3717,28 @@ class LethalChecker:
             outcome_cache=self._enum_apply_cache,
         )
 
+    # 我方已点结束回合：MAIN_END / MAIN_CLEANUP / MAIN_NEXT 期间 CURRENT_PLAYER 仍是我方，
+    # 但已不能再出牌 / 攻击。冻结在 MAIN_CLEANUP 解除，曾让被冻结的随从被算成可攻击、短暂误报变红
+    # （实战 2026-12-24：白骨卫士指挥官冻结，回合结束时闪出 24 vs 20）
+    _TURN_ENDING_STEPS = frozenset({"MAIN_END", "MAIN_CLEANUP", "MAIN_NEXT"})
+
+    def local_turn_ending(self) -> bool:
+        """我方回合正在结束（已点结束回合）：此时不再提示本回合斩杀。"""
+        gs = self.game_state
+        ge = gs.entities.get(gs.game_entity_id) if gs.game_entity_id is not None else None
+        if ge is None:
+            return False
+        step = ge.tags.get("STEP")
+        return self.is_local_turn() and str(step) in self._TURN_ENDING_STEPS
+
     def overlay_red_prompt_ok(self, *, opp_lethal_now: bool = False) -> bool:
         """
         Overlay 是否应变红：仅看场攻模拟总伤 vs 对手有效血，不受法力校验影响。
         我方回合=本回合斩；对方回合=下回合斩预览（与 calculate_lethal_potential 一致）。
         """
         if opp_lethal_now:
+            return False
+        if self.local_turn_ending():
             return False
         if not self.is_local_turn() and not self.is_opponent_turn():
             return False
@@ -3752,6 +3768,8 @@ class LethalChecker:
     ) -> bool:
         """是否向用户展示斩杀提示（含随机线概率阈值）。"""
         if opp_lethal_now:
+            return False
+        if self.local_turn_ending():
             return False
         if self.overlay_red_prompt_ok(opp_lethal_now=False):
             return True

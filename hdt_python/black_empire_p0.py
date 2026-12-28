@@ -215,16 +215,16 @@ def _apply_cthun_wrath(
 def _apply_cthun_domain(
     t, f, *, mult=1, rng=None, exclude_ids=(), **_kw,
 ) -> SpellApplyResult:
-    """克苏恩的领域：**随机**使两个其他友方随从 +2/+3。
+    """克苏恩的领域：**随机**使两个其他友方随从 +2/+2（卡牌数据仍写 +2/+3，以实战日志为准）。
 
     「其他」= 不含技能来源（滑行者巨怪 / 子嗣的身材、场上的克苏恩），由 exclude_ids 传入。
     - 有 rng（MC 试验）：随机抽两个，与实战一致
     - 无 rng（确定性路径）：取最差的两个，宁可少算，不误报斩杀
-    实战 2026-12-27：+2/+3 随机落在龙族美餐和迷你机上，没落到风怒的泰坦猛击者，
+    实战 2026-12-27：+2/+2 随机落在龙族美餐和迷你机上，没落到风怒的泰坦猛击者，
     旧逻辑「挑最好的两个」把约 50% 的斩杀显示成了 100%。
     """
     bonus_atk = 2 * max(int(mult), 1)
-    bonus_hp = 3 * max(int(mult), 1)
+    bonus_hp = 2 * max(int(mult), 1)  # 实战 2026-12-27：6/6→8/8、2/3→4/5
     excluded = {e for e in exclude_ids if e is not None}
     cands = [
         i for i, u in enumerate(f)
@@ -417,7 +417,7 @@ def board_cthun_activation_plays(gs, player_id: int, available_mana: int) -> lis
 def _apply_watch_over(
     t, f, *, mult=1, enemy_shield=False, rng=None, **_kw,
 ) -> SpellApplyResult:
-    """凌空守望：斩杀线取愤怒（随机 7）+ 领域（两随从 +2/+3）。"""
+    """凌空守望：斩杀线取愤怒（随机 7）+ 领域（随机两随从 +2/+2）。"""
     total = SpellApplyResult()
     _merge_spell_result(total, _apply_cthun_wrath(
         t, f, mult=mult, enemy_shield=enemy_shield, rng=rng,

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""凌空守望：克苏恩的愤怒 7 点随机 + 克苏恩的领域 +2/+3。"""
+"""凌空守望：克苏恩的愤怒 7 点随机 + 克苏恩的领域 +2/+2。"""
 from __future__ import annotations
 
 import random

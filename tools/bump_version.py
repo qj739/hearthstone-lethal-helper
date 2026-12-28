@@ -15,8 +15,9 @@ import sys
 from pathlib import Path
 
 VERSION_FILE = Path(__file__).resolve().parents[1] / "hdt_python" / "version.py"
-_VER_RE = re.compile(r'^VERSION = "V(\d+)\.(\d+)"$', re.M)
-_DATE_RE = re.compile(r'^VERSION_DATE = "(\d{4}-\d{2}-\d{2})"$', re.M)
+# 允许 Windows 换行（git autocrlf 检出后行尾是 \r\n）
+_VER_RE = re.compile(r'^VERSION = "V(\d+)\.(\d+)"(?=\r?$)', re.M)
+_DATE_RE = re.compile(r'^VERSION_DATE = "(\d{4}-\d{2}-\d{2})"(?=\r?$)', re.M)
 
 
 def read_version(text: str) -> tuple[int, int, str]:
@@ -41,14 +42,14 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--check", action="store_true", help="只打印当前版本")
     args = ap.parse_args()
-    text = VERSION_FILE.read_text(encoding="utf-8")
+    text = VERSION_FILE.read_bytes().decode("utf-8")
     major, minor, date = read_version(text)
     if args.check:
         print(f"V{major}.{minor} ({date})")
         return 0
     new_text, changed = bump_text(text, _dt.date.today().isoformat())
     if changed:
-        VERSION_FILE.write_text(new_text, encoding="utf-8", newline="\n")
+        VERSION_FILE.write_bytes(new_text.encode("utf-8"))  # 原样保留换行风格
         major, minor, date = read_version(new_text)
         print(f"[版本] 新的一天：升级为 V{major}.{minor}")
     else:

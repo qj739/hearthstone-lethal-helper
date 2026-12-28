@@ -36,3 +36,9 @@ def test_new_day_bumps_minor_once():
 def test_minor_goes_past_nine():
     text, _ = bump_text('VERSION = "V0.9"\nVERSION_DATE = "2027-01-01"\n', "2027-01-02")
     assert read_version(text)[:2] == (0, 10)
+
+
+def test_crlf_line_endings():
+    crlf = SAMPLE.replace("\n", "\r\n")
+    text, changed = bump_text(crlf, "2026-12-29")
+    assert changed and read_version(text) == (0, 2, "2026-12-29") and "\r\n" in text

@@ -113,6 +113,10 @@ class LethalMissAuditor:
         self._local_acted_this_turn = False
         self._samples: List[OverlaySample] = []
         self._max_samples = 60
+        # 疑似误报：本个我方回合第一次提示斩杀时的现场（回合结束仍未获胜则写报告）
+        self._turn_prompt_scene: Optional[Dict[str, Any]] = None
+        self._turn_prompt_info: Dict[str, Any] = {}
+        self._turn_false_reported = False
         self._busy = False
         self._on_miss = on_miss
 
@@ -127,6 +131,9 @@ class LethalMissAuditor:
             self._turn_prompted_before_action = False
             self._local_acted_this_turn = False
             self._samples.clear()
+            self._turn_prompt_scene = None
+            self._turn_prompt_info = {}
+            self._turn_false_reported = False
 
     def on_local_turn_start(self) -> None:
         """我方回合开始：清空「本回合是否已动手」与本回合提示标记。"""
@@ -134,6 +141,40 @@ class LethalMissAuditor:
             self._local_acted_this_turn = False
             self._turn_had_prompt = False
             self._turn_prompted_before_action = False
+            self._turn_prompt_scene = None
+            self._turn_prompt_info = {}
+            self._turn_false_reported = False
+
+    # ------------------------------------------------------------ 疑似误报
+    def wants_prompt_scene(self) -> bool:
+        """本个我方回合还没记录提示现场（只记第一次提示，避免每秒都做快照）。"""
+        with self._lock:
+            return self._turn_prompt_scene is None and not self._turn_false_reported
+
+    def note_local_prompt(self, scene: Dict[str, Any], info: Dict[str, Any]) -> None:
+        """我方回合内浮层提示斩杀：记下这一刻的现场与预测（场攻 / 血线 / 概率 / 路线）。"""
+        with self._lock:
+            if self._turn_prompt_scene is None:
+                self._turn_prompt_scene = scene
+                self._turn_prompt_info = dict(info)
+
+    def on_local_turn_end(self, gs: "GameState", power_parser: "PowerLogParser", checker=None) -> Optional[Path]:
+        """我方回合结束：本回合提示过斩杀但对手仍存活、对局未结束 → 记为疑似误报并保存日志。"""
+        with self._lock:
+            scene = self._turn_prompt_scene
+            info = dict(self._turn_prompt_info)
+            if scene is None or self._turn_false_reported:
+                return None
+            self._turn_false_reported = True
+        if getattr(power_parser, "_live_mode", True) is False:
+            return None
+        if _local_won_or_opponent_dead(gs):
+            return None
+        try:
+            return write_false_lethal_report(gs, power_parser, checker, prompt_scene=scene, prompt_info=info)
+        except Exception as e:  # noqa: BLE001
+            print(f"[误报审计] 写报告失败: {e}")
+            return None
 
     def on_local_action(self) -> None:
         """我方打出牌 / 攻击等：之后的提示算「打一半才发现」。"""
@@ -698,6 +739,101 @@ def build_scene_snapshot(gs: "GameState", checker=None) -> Dict[str, Any]:
     return scene
 
 
+def _anonymize_json_text(text: str, gs: "GameState") -> str:
+    for pid, name in (getattr(gs, "player_names", {}) or {}).items():
+        if name and "UNKNOWN" not in str(name).upper():
+            placeholder = LOCAL_PLACEHOLDER if pid == gs.local_player_id else OPPONENT_PLACEHOLDER
+            text = text.replace(str(name), placeholder)
+    return text
+
+
+def _write_game_log_and_scene(gs, power_parser, checker, stamp: str, *, scene=None):
+    """写 game_<stamp>.log（仅本局、已匿名）与 scene_<stamp>.json；返回 (game_log, scene_path, scene)。"""
+    out_dir = miss_reports_dir()
+    log_path = getattr(power_parser, "log_file", None) or ""
+    lines = anonymize_lines(trim_current_game_lines(str(log_path)), gs)
+    game_log: Optional[Path] = None
+    if lines:
+        game_log = out_dir / f"game_{stamp}.log"
+        game_log.write_text("".join(lines), encoding="utf-8")
+    if scene is None:
+        scene = build_scene_snapshot(gs, checker)
+    scene_path = out_dir / f"scene_{stamp}.json"
+    text = _anonymize_json_text(json.dumps(scene, ensure_ascii=False, indent=2, default=str), gs)
+    scene_path.write_text(text, encoding="utf-8")
+    return game_log, scene_path, scene
+
+
+def _local_won_or_opponent_dead(gs: "GameState") -> bool:
+    local, opp = gs.local_player_id, gs.opponent_player_id
+    if local is None or opp is None:
+        return True  # 无法判断时不报
+    if _entity_playstate_in(gs.get_hero(local), ("WON", 4)) or _any_player_entity_playstate(gs, local, ("WON", 4)):
+        return True
+    for values in (("CONCEDED", 8), ("LOST", 5)):
+        if _entity_playstate_in(gs.get_hero(opp), values) or _any_player_entity_playstate(gs, opp, values):
+            return True
+    hero = gs.get_hero(opp)
+    return hero is not None and int(getattr(hero, "current_health", 1) or 0) <= 0
+
+
+def write_false_lethal_report(
+    gs: "GameState",
+    power_parser: "PowerLogParser",
+    checker=None,
+    *,
+    prompt_scene: Dict[str, Any],
+    prompt_info: Dict[str, Any],
+) -> Path:
+    """疑似误报：本回合浮层提示斩杀，但回合结束时对手仍存活。
+
+    写 game_*.log（本局、已匿名）+ scene_*.json（提示那一刻的现场）+ scene_*_end.json（回合结束时）
+    + miss_*.json(pending)，和「报漏」一样放进 lethal_misses。
+    """
+    out_dir = miss_reports_dir()
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
+    game_log, scene_path, _ = _write_game_log_and_scene(gs, power_parser, checker, stamp, scene=prompt_scene)
+    end_scene = build_scene_snapshot(gs, checker)
+    end_path = out_dir / f"scene_{stamp}_end.json"
+    end_path.write_text(
+        _anonymize_json_text(json.dumps(end_scene, ensure_ascii=False, indent=2, default=str), gs),
+        encoding="utf-8",
+    )
+    opp = gs.get_hero(gs.opponent_player_id) if gs.opponent_player_id is not None else None
+    opp_left = None
+    if opp is not None:
+        opp_left = int(getattr(opp, "current_health", 0) or 0) + int(opp.tags.get("ARMOR", 0) or 0)
+    verdict = "⚠️ 疑似误报：提示斩杀，但本回合未获胜"
+    prob = prompt_info.get("prob")
+    diagnosis = (
+        f"回合 {prompt_info.get('turn')} | 提示时场攻 {prompt_info.get('face')} vs 对手有效血 "
+        f"{prompt_info.get('opp_hp')}"
+        + (f" | 斩杀概率 {float(prob):.0%}" if prob is not None else "")
+        + f" | 路线: {prompt_info.get('note') or '-'} | 回合结束时对手剩 {opp_left}"
+    )
+    path = out_dir / f"miss_{stamp}.json"
+    payload = MissReport(
+        status="pending",
+        created_at=datetime.now().isoformat(timespec="seconds"),
+        log_path="",  # 不记录本机原始日志路径
+        runtime_prompted=True,
+        prompted_before_action=bool(prompt_info.get("before_action")),
+        local_won=False,
+        end_type="疑似误报",
+        verdict=verdict,
+        note="",
+        last_sample=dict(prompt_info),
+        diagnosis=diagnosis,
+        report_path=str(path),
+        game_log=str(game_log) if game_log else "",
+        scene=str(scene_path),
+    )
+    path.write_text(json.dumps(asdict(payload), ensure_ascii=False, indent=2), encoding="utf-8")
+    _write_pending_queue(out_dir, path, verdict, diagnosis)
+    print(f"[误报审计] {verdict} | {diagnosis} | 已保存 {path.name}")
+    return path
+
+
 def write_manual_report(
     gs: "GameState",
     power_parser: "PowerLogParser",
@@ -708,22 +844,7 @@ def write_manual_report(
     """「报漏」按钮：写 game_*.log（仅本局、已匿名）+ scene_*.json + miss_*.json(pending)。"""
     out_dir = miss_reports_dir()
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-
-    log_path = getattr(power_parser, "log_file", None) or ""
-    lines = anonymize_lines(trim_current_game_lines(str(log_path)), gs)
-    game_log: Optional[Path] = None
-    if lines:
-        game_log = out_dir / f"game_{stamp}.log"
-        game_log.write_text("".join(lines), encoding="utf-8")
-
-    scene = build_scene_snapshot(gs, checker)
-    scene_path = out_dir / f"scene_{stamp}.json"
-    text = json.dumps(scene, ensure_ascii=False, indent=2, default=str)
-    for pid, name in (getattr(gs, "player_names", {}) or {}).items():
-        if name and "UNKNOWN" not in str(name).upper():
-            placeholder = LOCAL_PLACEHOLDER if pid == gs.local_player_id else OPPONENT_PLACEHOLDER
-            text = text.replace(str(name), placeholder)
-    scene_path.write_text(text, encoding="utf-8")
+    game_log, scene_path, scene = _write_game_log_and_scene(gs, power_parser, checker, stamp)
 
     chk = scene.get("checker", {}) if isinstance(scene.get("checker"), dict) else {}
     verdict = "🙋 手动上报：玩家认为有斩杀，浮层未提示"

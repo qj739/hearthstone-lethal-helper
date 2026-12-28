@@ -209,3 +209,68 @@ def test_manual_report_writes_scene_and_log(tmp_path, monkeypatch):
     assert scene["opponent"]["hero"]["damage"] == 18
     assert scene["checker"]["opponent_effective_hp"] == 12
     assert (tmp_path / "PENDING.md").is_file()
+
+
+# --- 疑似误报：提示斩杀但本回合未获胜 ------------------------------------------------
+
+def _false_lethal_setup(tmp_path, monkeypatch):
+    monkeypatch.setattr(audit, "miss_reports_dir", lambda: tmp_path)
+    log = tmp_path / "Power.log"
+    log.write_text(
+        GS + "CREATE_GAME\n" + GS + "TAG_CHANGE Entity=RealMe#5678 tag=TURN value=7\n",
+        encoding="utf-8",
+    )
+    gs = _scene_gs()
+    lc = LethalChecker(gs)
+    lc.overlay_board_face_damage()
+    parser = SimpleNamespace(log_file=str(log), _live_mode=True)
+    aud = LethalMissAuditor()
+    aud.on_local_turn_start()
+    return gs, lc, parser, aud
+
+
+def _prompt(aud, gs, lc):
+    assert aud.wants_prompt_scene()
+    scene = audit.build_scene_snapshot(gs, lc)
+    aud.note_local_prompt(scene, {"turn": 7, "face": 15, "opp_hp": 12, "prob": 1.0,
+                                  "note": "法术:测试", "before_action": True})
+    assert not aud.wants_prompt_scene()  # 一回合只记第一次提示
+
+
+def test_false_lethal_report_when_prompted_but_opponent_survives(tmp_path, monkeypatch):
+    gs, lc, parser, aud = _false_lethal_setup(tmp_path, monkeypatch)
+    _prompt(aud, gs, lc)
+    report = aud.on_local_turn_end(gs, parser, lc)
+    assert report is not None
+    data = json.loads(report.read_text(encoding="utf-8"))
+    assert data["end_type"] == "疑似误报" and "疑似误报" in data["verdict"]
+    assert data["runtime_prompted"] is True and data["log_path"] == ""
+    assert "15 vs 对手有效血 12" in data["diagnosis"] and "回合结束时对手剩" in data["diagnosis"]
+    game_log = Path(data["game_log"]).read_text(encoding="utf-8")
+    assert "CREATE_GAME" in game_log and "RealMe" not in game_log  # 已匿名
+    assert Path(data["scene"]).is_file()
+    assert list(tmp_path.glob("scene_*_end.json"))  # 回合结束时的现场
+    # 同一回合不会重复报告
+    assert aud.on_local_turn_end(gs, parser, lc) is None
+
+
+def test_no_false_lethal_report_when_won(tmp_path, monkeypatch):
+    gs, lc, parser, aud = _false_lethal_setup(tmp_path, monkeypatch)
+    _prompt(aud, gs, lc)
+    gs.get_hero(gs.opponent_player_id).damage = 30  # 对手已死
+    assert aud.on_local_turn_end(gs, parser, lc) is None
+    assert not list(tmp_path.glob("miss_*.json"))
+
+
+def test_no_false_lethal_report_without_prompt(tmp_path, monkeypatch):
+    gs, lc, parser, aud = _false_lethal_setup(tmp_path, monkeypatch)
+    assert aud.on_local_turn_end(gs, parser, lc) is None
+    assert not list(tmp_path.glob("miss_*.json"))
+
+
+def test_new_turn_resets_prompt_scene(tmp_path, monkeypatch):
+    gs, lc, parser, aud = _false_lethal_setup(tmp_path, monkeypatch)
+    _prompt(aud, gs, lc)
+    aud.on_local_turn_start()  # 下一个我方回合：上回合的提示不再算
+    assert aud.wants_prompt_scene()
+    assert aud.on_local_turn_end(gs, parser, lc) is None

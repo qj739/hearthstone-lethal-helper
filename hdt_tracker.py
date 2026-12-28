@@ -483,6 +483,11 @@ class HearthstoneTracker:
         is_local_turn = self.lethal_checker.is_local_turn()
         if is_local_turn and not self._was_local_turn:
             self.miss_auditor.on_local_turn_start()
+        elif self._was_local_turn and not is_local_turn:
+            # 我方回合结束：提示过斩杀但没赢 → 疑似误报（保存日志与现场）
+            self.miss_auditor.on_local_turn_end(
+                self.game_state, self.power_parser, self.lethal_checker,
+            )
         self._was_local_turn = is_local_turn
         is_opp_turn = (
             self.lethal_checker.is_opponent_turn()
@@ -531,6 +536,9 @@ class HearthstoneTracker:
         if (prompt_lethal or show_lethal) and face_now <= 0 and total_damage <= 0:
             prompt_lethal = False
             show_lethal = False
+
+        if is_local_turn and (prompt_lethal or show_lethal) and self.miss_auditor.wants_prompt_scene():
+            self._note_local_lethal_prompt(face_now)
 
         if (prompt_lethal or show_lethal) and not self.last_lethal_check:
             print("\n" + "🎯" * 30)
@@ -591,6 +599,31 @@ class HearthstoneTracker:
         self._last_hdt_issues = key
         if issues:
             print("\n[HDT 对比] " + format_compare_report(issues, ours, hdt).replace("\n", "\n[HDT 对比] "))
+
+    def _note_local_lethal_prompt(self, face_now: int) -> None:
+        """我方回合第一次提示斩杀：记下这一刻的现场，回合结束仍未获胜时写入疑似误报报告。"""
+        from hdt_python.lethal_miss_audit import build_scene_snapshot
+
+        try:
+            scene = build_scene_snapshot(self.game_state, self.lethal_checker)
+            _mx, prob, uses_random, _top = self.lethal_checker.overlay_face_stats()
+            ge_id = self.game_state.game_entity_id
+            turn = (
+                self.game_state.entities[ge_id].tags.get("TURN")
+                if ge_id and ge_id in self.game_state.entities else None
+            )
+            info = {
+                "turn": turn,
+                "face": int(face_now or 0),
+                "opp_hp": int(self.lethal_checker.get_opponent_effective_hp() or 0),
+                "prob": float(prob or 0.0),
+                "random": bool(uses_random),
+                "note": self.lethal_checker.overlay_spell_note() or "",
+                "before_action": not self.miss_auditor._local_acted_this_turn,
+            }
+            self.miss_auditor.note_local_prompt(scene, info)
+        except Exception as e:  # noqa: BLE001
+            print(f"[误报审计] 记录提示现场失败: {e}")
 
     def _update_overlay(
         self,

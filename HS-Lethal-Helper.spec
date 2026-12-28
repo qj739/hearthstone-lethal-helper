@@ -17,6 +17,7 @@ a = Analysis(
         'overlay_win',
         'overlay_settings_ui',
         'hdt_python.app_paths',
+        'hdt_python.version',
         'hdt_python.overlay_settings',
         'hdt_python.log_watcher',
         'hdt_python.power_parser',

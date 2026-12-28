@@ -28,7 +28,9 @@ class OverlaySettingsWindow:
 
     def run(self) -> None:
         self.root = tk.Tk()
-        self.root.title("Overlay 设置")
+        from hdt_python.version import VERSION
+
+        self.root.title(f"Overlay 设置 {VERSION}")
         self.root.geometry("520x560")
         self.root.minsize(480, 520)
         self.root.configure(bg="#f0f2f5")

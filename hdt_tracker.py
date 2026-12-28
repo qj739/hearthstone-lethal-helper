@@ -1118,6 +1118,17 @@ def main():
 
     args = parser.parse_args()
 
+    from hdt_python.version import VERSION, app_caption
+
+    print(f"HS 斩杀助手 {VERSION}")
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            ctypes.windll.kernel32.SetConsoleTitleW(app_caption())  # 控制台窗口标题栏
+        except Exception:
+            pass
+
     settings_path = Path(args.settings_path) if args.settings_path else None
     settings_store = OverlaySettingsStore(settings_path)
     settings_store.load()

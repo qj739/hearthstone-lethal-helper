@@ -401,7 +401,9 @@ class Overlay:
         self._refresh_sec = 0.5
         self._show_border = True
         self._show_header = True
-        self._header_text = "HS 斩杀助手"
+        from hdt_python.version import app_caption
+
+        self._header_text = app_caption("HS 斩杀助手")
         self._show_menu_bar = True
         self._on_settings = None
         self._on_close = None
@@ -430,7 +432,10 @@ class Overlay:
             self._refresh_sec = max(0.2, int(getattr(settings, "refresh_ms", 500)) / 1000.0)
             self._show_border = bool(getattr(settings, "show_border", True))
             self._show_header = bool(getattr(settings, "show_header", True))
-            self._header_text = (getattr(settings, "app_title", "") or "HS 斩杀助手").strip()
+            from hdt_python.version import app_caption
+
+            # 标题栏带版本号：「HS 斩杀助手 V0.1」
+            self._header_text = app_caption(getattr(settings, "app_title", "") or "HS 斩杀助手")
             self.opacity = max(80, min(255, int(getattr(settings, "opacity", self.opacity))))
             self.use_layered = bool(getattr(settings, "use_layered", self.use_layered))
             self.attach_to_game = bool(getattr(settings, "attach_to_game", self.attach_to_game))

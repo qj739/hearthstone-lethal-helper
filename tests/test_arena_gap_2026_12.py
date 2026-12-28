@@ -337,3 +337,31 @@ def test_sleepy_resident_deathrattle_puts_attackers_to_sleep():
     gs.get_entity(20).card_id = "T35"
     face, prob = _lethal(gs)
     assert face >= 15 and prob >= 0.95, (face, prob)
+
+
+def _army_board(with_location: bool):
+    """实战 2026-12-25：1 地标 + 2 随从，亡者大军只能召出 4 个 2/2 突袭食尸鬼，清不掉 2+8 血的两个嘲讽。"""
+    gs = _gs(10, mana=7)
+    gs.get_entity(1).tags["CORPSES"] = 19
+    _ready(gs, 10, 4, 6, card_id="TTN_733", rush=True)
+    _ready(gs, 11, 8, 8)
+    _minion(gs, 20, 2, 5, 2, taunt=True, card_id="T52")
+    _minion(gs, 21, 2, 4, 8, taunt=True, card_id="T48")
+    if with_location:
+        loc = gs.get_entity(40)
+        loc.cardtype = "LOCATION"
+        loc.controller = 1
+        loc.zone = "PLAY"
+        loc.card_id = "BE_780"
+        loc.health = 3
+        loc.damage = 0
+        loc.tags.update({"ZONE": "PLAY", "CARDTYPE": "LOCATION", "HEALTH": 3, "ZONE_POSITION": 1})
+    _hand_spell(gs, 30, 1, "RLK_060", 5)
+    return _lethal(gs)
+
+
+def test_location_takes_a_board_slot_for_summons():
+    face, prob = _army_board(with_location=False)  # 5 个食尸鬼：清嘲后 4+8=12 打 10
+    assert face >= 10 and prob >= 0.95, (face, prob)
+    face, prob = _army_board(with_location=True)   # 地标占一格：只有 4 个，不能斩
+    assert prob == 0.0, (face, prob)

@@ -1306,6 +1306,13 @@ def apply_leokk_aura_on_minion_added(fighters: List[dict], new_unit: dict) -> No
         )
 
 
+def friendly_board_has_room(fighters: List[dict]) -> bool:
+    """我方场面是否还有空格：存活随从（不含占位）+ 场上地标 < 7。"""
+    minions = sum(1 for f in _friendly_minions(fighters) if not f.get("_placeholder"))
+    locations = max((int(f.get("_board_locations", 0) or 0) for f in fighters), default=0)
+    return minions + locations < MAX_BOARD_MINIONS
+
+
 def _summon_friendly_fighter(
     fighters: List[dict],
     atk: int,
@@ -1326,9 +1333,9 @@ def _summon_friendly_fighter(
     """
     法术当回合召唤随从。
     冲锋：可打脸；突袭：仅可解场；否则召唤失调（本回合不能攻击）。
-    场面已有 7 个存活随从时不召唤。
+    场面已满（7 格：存活随从 + 场上地标）时不召唤。
     """
-    if len(_friendly_minions(fighters)) >= MAX_BOARD_MINIONS:
+    if not friendly_board_has_room(fighters):
         return
     if charge:
         attacks_left, can_face = (2 if windfury else 1), True

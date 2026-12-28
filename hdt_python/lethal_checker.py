@@ -1389,6 +1389,10 @@ class LethalChecker:
     ) -> None:
         from .spell_board import apply_leokk_aura_on_minion_added
 
+        from .spell_board import friendly_board_has_room
+
+        if not friendly_board_has_room(fighters):
+            return  # 场面已满（含地标占格）：打不出手牌冲锋随从
         unit = self._hand_charge_fighter(entity, atk)
         fighters.append(unit)
         apply_leokk_aura_on_minion_added(fighters, unit)
@@ -1396,6 +1400,8 @@ class LethalChecker:
             player_id is not None
             and double_agent_summons_copy(self.game_state, player_id, entity)
         ):
+            if not friendly_board_has_room(fighters):
+                return
             copy_unit = self._hand_charge_fighter(
                 entity, atk, entity_id=-entity.entity_id,
             )
@@ -5597,6 +5603,12 @@ class LethalChecker:
         stamp_board_leokk_aura(list(by_id.values()), leokk_n)
         persistent_atk = count_persistent_minion_atk_aura(self.game_state, player_id)
         stamp_persistent_minion_atk_aura(list(by_id.values()), persistent_atk)
+        # 地标占场面格子：召唤上限 = 7 - 地标数（实战 2026-12-25：1 地标 + 2 随从，亡者大军只召出 4 个）
+        from .location_board import get_board_locations
+
+        n_locations = len(get_board_locations(self.game_state, player_id))
+        for f in by_id.values():
+            f["_board_locations"] = n_locations
 
         fighters = [
             f for f in by_id.values()
@@ -5609,7 +5621,8 @@ class LethalChecker:
         need_persistent = persistent_atk > 0 and not any(
             int(f.get("_persistent_minion_atk", 0) or 0) for f in fighters
         )
-        if need_leokk or need_persistent:
+        need_slots = n_locations > 0 and not fighters
+        if need_leokk or need_persistent or need_slots:
             fighters.append({
                 "kind": "minion",
                 "card_id": "",
@@ -5620,6 +5633,8 @@ class LethalChecker:
                 "_board_leokk_count": leokk_n,
                 "_persistent_minion_atk": persistent_atk,
                 "_persistent_atk_applied": True,
+                "_board_locations": n_locations,
+                "_placeholder": True,  # 只用来携带光环 / 地标计数，不占场面格子
             })
 
         # 本回合不能攻击的友方随从仍须进入 fighters，否则全体 AOE

@@ -583,6 +583,15 @@ SPELL_TARGET_FACE = -1
 _CURRENT_STEP_CARD: contextvars.ContextVar = contextvars.ContextVar(
     "current_step_card", default=None,
 )
+# 当前这步之后还要打的牌 (steps, 打完这步后剩余法力)：抉择类效果（克苏恩技能）据此往后看
+_REMAINING_STEPS: contextvars.ContextVar = contextvars.ContextVar(
+    "remaining_steps", default=None,
+)
+
+
+def remaining_steps_after_current():
+    """返回 (后续步骤列表, 剩余法力) 或 None。"""
+    return _REMAINING_STEPS.get()
 
 
 class SpellTargetPlan:
@@ -1945,6 +1954,116 @@ def _any_death_since(before: dict, taunts: List[dict], fighters: List[dict]) -> 
         if hp > 0 and key not in still_present:
             return True
     return False
+
+
+# 只有「不压轴就没用」的压轴牌才用垫费：没触发时这条线本身就没意义，剩余法力按已花光处理不会漏斩
+FINALE_GAP_FILL_IDS = frozenset({"DEEP_029"})
+
+
+def card_has_finale(card) -> bool:
+    """手牌带压轴（FINALE）关键字。"""
+    if card is None:
+        return False
+    try:
+        return int(card.tags.get("FINALE", 0) or 0) == 1
+    except Exception:
+        return False
+
+
+def _finale_filler_hero_power(gs, player_id, next_turn: bool):
+    """可用来垫费的英雄技能：(实体, 法力费)。不看技能效果（只当花法力），残骸技能不算。"""
+    try:
+        from .hero_power_board import get_active_hero_power, hero_power_cost, hero_power_is_ready
+        hp = get_active_hero_power(gs, player_id)
+        if hp is None or not hero_power_is_ready(hp, next_turn=next_turn):
+            return None
+        if int(hp.tags.get("CORPSE_SPENDER", 0) or 0) == 1:
+            return None
+        cost = hero_power_cost(hp, gs, player_id)
+        if cost <= 0 or cost >= 999:
+            return None
+        return hp, cost
+    except Exception:
+        return None
+
+
+def finale_gap_plan(
+    gs, player_id, gap, seq, fighters, spent_hand_ids, card,
+    *, hero_power_free: bool = True, next_turn: bool = False,
+):
+    """压轴牌之前怎样恰好花掉 gap 点法力。返回垫费列表 [(\"minion\", 实体) / (\"hero_power\", 实体)]，不行返回 None。
+
+    - 手里「不带战吼、不在本序列里」的随从：不影响场面伤害，也不会误伤我方（法术、随机战吼不用）
+    - 英雄技能（本回合还没用、这条线也没用它）：只当花法力，效果不计；保守占一个场位（可能召唤）
+    - 垫费随从占场位：与压轴随从一起不能超过 7 个随从
+    优先只用随从，凑不满再加英雄技能。
+    """
+    if gap <= 0:
+        return [] if gap == 0 else None
+    if gs is None or player_id is None or not hasattr(gs, "get_hand"):
+        return None
+    used = {getattr(c, "entity_id", None) for _d, _c, c in seq}
+    used |= set(spent_hand_ids or ())
+    used.add(getattr(card, "entity_id", None))
+    try:
+        hand = list(gs.get_hand(player_id))
+    except Exception:
+        return None
+    minions = []
+    for e in hand:
+        if e.entity_id in used or not getattr(e, "is_minion", False):
+            continue
+        tags = e.tags
+        if int(tags.get("BATTLECRY", 0) or 0) or int(tags.get("FINALE", 0) or 0):
+            continue
+        c = int(getattr(e, "cost", 0) or 0)
+        if 0 < c <= gap:
+            minions.append((c, e))
+    slots = 7 - len(_friendly_minions(fighters)) - (1 if getattr(card, "is_minion", False) else 0)
+
+    def subset(target, max_n):
+        # 子集和：最多 max_n 个随从恰好凑出 target，返回所用随从
+        if target == 0:
+            return []
+        if max_n <= 0:
+            return None
+        reach = {0: []}
+        for c, e in minions:
+            for spent, picked in list(reach.items()):
+                tot = spent + c
+                if tot <= target and len(picked) + 1 <= max_n:
+                    cand = picked + [e]
+                    if tot not in reach or len(reach[tot]) > len(cand):
+                        reach[tot] = cand
+        return reach.get(target)
+
+    picked = subset(gap, slots)
+    if picked is not None:
+        return [("minion", e) for e in picked]
+    if hero_power_free:
+        hp = _finale_filler_hero_power(gs, player_id, next_turn)
+        if hp is not None and hp[1] <= gap and slots >= 1:
+            rest = subset(gap - hp[1], slots - 1)
+            if rest is not None:
+                return [("minion", e) for e in rest] + [("hero_power", hp[0])]
+    return None
+
+
+def finale_gap_fillable(gs, player_id, gap, seq, fighters, spent_hand_ids, card, **kw) -> bool:
+    return finale_gap_plan(gs, player_id, gap, seq, fighters, spent_hand_ids, card, **kw) is not None
+
+
+def finale_filler_label(plan) -> str:
+    """垫费说明：如「烈焰元素」「英雄技能」「烈焰元素+英雄技能」。"""
+    from .board_damage import card_display_name_zh
+
+    names = []
+    for kind, e in plan or ():
+        if kind == "hero_power":
+            names.append("英雄技能")
+        else:
+            names.append(card_display_name_zh(e.card_id or "", e.card_id or "随从"))
+    return "+".join(names)
 
 
 def _friendly_minions(fighters: List[dict]) -> List[dict]:
@@ -3386,6 +3505,12 @@ def _spell_sequence_mana_walk(
             bounce_cost = bounce.base_cost if bounce else 2
             if mana_left >= bounce_cost:
                 mana_left -= bounce_cost
+        # 垫费压轴牌（宝石投掷者）收尾：多余法力已被垫费随从花掉，后续冲锋 / 武器 / 技能不能再用
+        if (
+            not pending and idx == len(sequence) and mana_left > 0
+            and _spell_card_id(card) in FINALE_GAP_FILL_IDS and card_has_finale(card)
+        ):
+            mana_left = 0
     return mana_left, skipped_original
 
 # 初始之火 → 传承之火（HJSON：衍生牌 id 为 SW_108t，Core/原版均共用）
@@ -4102,6 +4227,25 @@ def _apply_spell_sequence_impl(
             and cost == mana_left
             and is_last_in_sequence
         )
+        finale_filler_gap = 0
+        if (
+            not finale_active
+            and is_last_in_sequence
+            and mana_left is not None
+            and cost < mana_left
+            and card_has_finale(card)
+            and _step_card_id(defn, card) in FINALE_GAP_FILL_IDS
+        ):
+            plan = finale_gap_plan(
+                gs, player_id, mana_left - cost, seq, fighters, spent_hand_ids, card,
+                hero_power_free=not hp_used_inline, next_turn=next_turn_preview,
+            )
+            if plan is not None:
+                # 先用无战吼小随从 / 英雄技能把多余法力垫掉，再打压轴牌（实战 2026-12-27 宝石投掷者）
+                finale_active = True
+                finale_filler_gap = mana_left - cost
+                if any(kind == "hero_power" for kind, _e in plan):
+                    hp_used_inline = True
 
         tyrande_eligible = (
             tyrande_double_remaining > 0
@@ -4165,6 +4309,10 @@ def _apply_spell_sequence_impl(
                     lashing_echo_pending += 1
 
                 step_token = _CURRENT_STEP_CARD.set(current_card)
+                rest_token = _REMAINING_STEPS.set((
+                    list(pending) + list(seq[idx:]) if not single_play else [],
+                    None if mana_left is None else mana_left - cost,
+                ))
                 try:
                     res = defn.apply(
                         taunts, fighters, mult=spell_mult, enemy_shield=enemy_shield, rng=roll,
@@ -4181,6 +4329,7 @@ def _apply_spell_sequence_impl(
                         spent_hand_ids=spent_hand_ids,
                     )
                 finally:
+                    _REMAINING_STEPS.reset(rest_token)
                     _CURRENT_STEP_CARD.reset(step_token)
                 res = _coerce_spell_apply_result(res)
                 _merge_step_result(total, res, defn, current_card)
@@ -4207,7 +4356,7 @@ def _apply_spell_sequence_impl(
                     shattered_arcane_flow_entities.add(eid)
 
                 if mana_left is not None and not mana_paid:
-                    mana_left -= cost
+                    mana_left -= cost + finale_filler_gap
                 if mana_left is not None and res.mana_crystal_gain > 0:
                     mana_left += res.mana_crystal_gain
                 if not mana_paid:

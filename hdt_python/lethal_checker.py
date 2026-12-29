@@ -4655,6 +4655,31 @@ class LethalChecker:
         self._overlay_best_hp_name = None
         return mc_max, ""
 
+    def _finale_filler_note(self, seq, available_mana, hero_power_name) -> str:
+        """压轴要花光法力：说明先用什么垫费（无战吼小随从 / 英雄技能）。"""
+        from .spell_board import finale_filler_label, finale_gap_plan
+
+        mana = int(available_mana)
+        gs = self.game_state
+        local = gs.local_player_id
+        if hero_power_name and local is not None:
+            from .hero_power_board import usable_hero_power
+
+            row = usable_hero_power(gs, local, mana, next_turn=self._hero_power_next_turn())
+            if row is not None:
+                mana -= int(row[2] or 0)
+        before = LethalChecker._mana_after_spell_sequence(seq[:-1], mana)
+        gap = (before or 0) - int(seq[-1][1] or 0)
+        if gap <= 0 or local is None:
+            return ""
+        plan = finale_gap_plan(
+            gs, local, gap, seq, [], set(), seq[-1][2],
+            hero_power_free=not hero_power_name, next_turn=self._hero_power_next_turn(),
+        )
+        if not plan:
+            return f"(先垫{gap}费再压轴)"
+        return f"(先用{finale_filler_label(plan)}垫{gap}费再压轴)"
+
     def _format_spell_note(
         self,
         seq,
@@ -4670,6 +4695,13 @@ class LethalChecker:
             parts.append(f"技能:{hero_power_name}")
         if seq:
             names = "+".join(d.name for d, _, _ in seq)
+            from .spell_board import FINALE_GAP_FILL_IDS, _spell_card_id, card_has_finale
+            last_card = seq[-1][2]
+            if (
+                available_mana is not None and card_has_finale(last_card)
+                and _spell_card_id(last_card) in FINALE_GAP_FILL_IDS
+            ):
+                names += self._finale_filler_note(seq, available_mana, hero_power_name)
             parts.append(f"法术:{names}")
         if hand_charges and available_mana is not None:
             mana_left = LethalChecker._mana_after_spell_sequence(seq, available_mana)

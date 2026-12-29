@@ -269,6 +269,39 @@ _CTHUN_CHOICES = (
 _CTHUN_RANDOM_CHOICES = frozenset({"_apply_cthun_wrath", "_apply_cthun_domain"})
 _CTHUN_DECISION_SEEDS = tuple(range(8))
 
+# 技能选择缓存：MC 每次试验从同一局面出发，选择结果相同，不必每次重算（往后看很贵）
+_CTHUN_DECISION_CACHE: dict = {}
+_CTHUN_DECISION_CACHE_MAX = 4096
+
+
+def _unit_fingerprint(units) -> tuple:
+    out = []
+    for u in units:
+        if not isinstance(u, dict):
+            out.append(repr(u))
+            continue
+        out.append(tuple(sorted(
+            (k, v) for k, v in u.items() if isinstance(v, (int, bool, str, float, type(None)))
+        )))
+    return tuple(out)
+
+
+def _cthun_decision_key(t, f, *, mult, enemy_shield, card, allowed, rest_steps, rest_mana, gs):
+    try:
+        hand = ()
+        if gs is not None and hasattr(gs, "get_hand"):
+            pid = getattr(gs, "local_player_id", None)
+            if pid is not None:
+                hand = tuple(sorted((e.entity_id, int(e.cost or 0)) for e in gs.get_hand(pid)))
+        return (
+            id(gs), hand, getattr(card, "entity_id", None), mult, bool(enemy_shield),
+            None if allowed is None else tuple(sorted(allowed)),
+            tuple((getattr(c, "entity_id", None), int(cost or 0)) for _d, cost, c in rest_steps),
+            rest_mana, _unit_fingerprint(t), _unit_fingerprint(f),
+        )
+    except Exception:
+        return None
+
 
 def _apply_cthun_choose_one(
     t, f, *, mult=1, enemy_shield=False, rng=None, card=None, allowed=None, **kw,
@@ -286,11 +319,37 @@ def _apply_cthun_choose_one(
         fn = globals()[name]
         return fn(ts, fs, mult=mult, enemy_shield=enemy_shield, rng=r, card=card, **kw)
 
+    from .spell_board import _apply_spell_sequence_impl, remaining_steps_after_current
+
+    # 后面还要打的牌一起算（如巨怪选愤怒 + 宝石投掷者压轴，比选领域赌风怒更稳）
+    rest = remaining_steps_after_current()
+    rest_steps, rest_mana = rest if rest else ([], None)
+
     def score_once(name, r) -> int:
         ts, fs = deepcopy(t), deepcopy(f)
         res = run(name, ts, fs, r)
         face = int(res.direct_face_damage or 0) + int(res.battlecry_face_damage or 0)
+        if rest_steps:
+            try:
+                more, _hp, _m = _apply_spell_sequence_impl(
+                    ts, fs, list(rest_steps), enemy_shield=enemy_shield,
+                    rng=r if r is not None else random.Random(0),
+                    gs=kw.get("gs"), player_id=kw.get("player_id"), mana_budget=rest_mana,
+                )
+                face += int(more.direct_face_damage or 0) + int(more.battlecry_face_damage or 0)
+            except Exception:
+                pass
         return face + (project_board_face_after_spell(ts, fs, enemy_shield) or 0)
+
+    key = _cthun_decision_key(
+        t, f, mult=mult, enemy_shield=enemy_shield, card=card, allowed=allowed,
+        rest_steps=rest_steps, rest_mana=rest_mana, gs=kw.get("gs"),
+    )
+    if key is not None and key in _CTHUN_DECISION_CACHE:
+        cached = _CTHUN_DECISION_CACHE[key]
+        if cached is None:
+            return SpellApplyResult()
+        return run(cached, t, f, rng)
 
     best_name, best_score = None, -1.0
     for _label, name in _CTHUN_CHOICES:
@@ -303,6 +362,10 @@ def _apply_cthun_choose_one(
             score = float(score_once(name, None))
         if score > best_score:
             best_name, best_score = name, score
+    if key is not None:
+        if len(_CTHUN_DECISION_CACHE) >= _CTHUN_DECISION_CACHE_MAX:
+            _CTHUN_DECISION_CACHE.clear()
+        _CTHUN_DECISION_CACHE[key] = best_name
     if best_name is None:
         return SpellApplyResult()
     return run(best_name, t, f, rng)

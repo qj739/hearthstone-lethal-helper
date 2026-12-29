@@ -730,6 +730,25 @@ _SPELLS = [
     (("WW_001t8",), 2, "辐光雕文", _apply_radiant_glyph, False, None),
 ]
 
+def _apply_gem_thrower(t, f, *, mult=1, card=None, finale_active=False, gs=None, player_id=None,
+                       enemy_shield=False, rng=None, **_kw):
+    """穴居人宝石投掷者：压轴——你每有一个法力水晶，随机对一个敌人造成 1 点伤害。
+
+    压轴 = 用最后的法力打出（引擎判断，可先用无战吼小随从垫费）。身材本回合不能攻击。
+    """
+    from .spell_board import max_mana_crystals_for_spells
+
+    _summon_bc_body(f, card, mult=mult)
+    if not finale_active:
+        return SpellApplyResult()
+    n = max_mana_crystals_for_spells(gs, player_id) if gs is not None and player_id is not None else 0
+    if n <= 0:
+        return SpellApplyResult()
+    return _apply_random_split_damage(
+        t, f, n * max(int(mult), 1), enemy_shield=enemy_shield, rng=rng, include_enemy_hero=True,
+    )
+
+
 _BATTLECRIES = [
     ("RLK_958", 1, "骷髅帮手", _bc(_bc_buff_undead_attack), False),
     ("WORK_002", 2, "忙碌机器人", _bc(_bc_busybot), False),
@@ -741,6 +760,8 @@ _BATTLECRIES = [
     ("BE_283", 4, "鲜血邪魔", _bc(_bc_blood_fiend), False),
     ("BE_781t11", 7, "腐臭吞噬者", _bc(_bc_destroy_enemy), False),
     ("BE_781t12", 7, "腐臭吞噬者", _bc(_bc_destroy_enemy), False),
+    # 实战 2026-12-27：滑行者巨怪 + 1 费垫费 + 宝石投掷者压轴 10 点随机伤害可斩杀，旧版未建模
+    ("DEEP_029", 3, "穴居人宝石投掷者", _apply_gem_thrower, True),
 ]
 
 # 突袭身材（本回合可攻击随从解嘲）；长臂执法者 / 神秘动物饲养员另有条件加攻实现（见上）

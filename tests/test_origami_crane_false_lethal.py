@@ -104,10 +104,18 @@ def test_army_corpsicle_taunt_clear_fast():
     _scene(gs)
     _hand(gs, 28, 1, "RLK_060", 5)
     _hand(gs, 137, 1, "VAC_427", 2)
+    # 主搜索本身要快；穿插深搜（没斩杀时额外限时 3 秒）单独计
+    lc = LethalChecker(gs)
+    lc.free_interleave_enabled = False
     t0 = time.perf_counter()
-    face = LethalChecker(gs).overlay_board_face_damage()
+    face = lc.overlay_board_face_damage()
     elapsed = time.perf_counter() - t0
     assert elapsed < 3.0, f"still too slow: {elapsed:.2f}s face={face}"
+    t1 = time.perf_counter()
+    face2 = LethalChecker(gs).overlay_board_face_damage()
+    elapsed2 = time.perf_counter() - t1
+    assert face2 == face
+    assert elapsed2 < elapsed + 3.0 + 1.5, f"interleave over budget: {elapsed2:.2f}s"
     print("OK army+corpsicle fast", face, f"{elapsed:.3f}s")
 
 

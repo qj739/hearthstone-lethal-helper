@@ -50,6 +50,10 @@ class OverlaySettings:
     # 控制台
     console_refresh_sec: float = 2.0
 
+    # 计算：主搜索没斩杀时，再限时搜「随从攻击穿插法术」的任意顺序
+    interleave_search: bool = True
+    interleave_search_sec: int = 3
+
     def normalized(self) -> "OverlaySettings":
         """钳制非法值，返回新实例。"""
         d = asdict(self)
@@ -61,6 +65,8 @@ class OverlaySettings:
         d["offset_y"] = max(0, min(600, int(d["offset_y"])))
         d["refresh_ms"] = max(200, min(2000, int(d["refresh_ms"])))
         d["console_refresh_sec"] = max(0.5, min(10.0, float(d["console_refresh_sec"])))
+        d["interleave_search"] = bool(d["interleave_search"])
+        d["interleave_search_sec"] = max(1, min(10, int(d["interleave_search_sec"])))
         d["app_title"] = (d["app_title"] or "HS 斩杀助手").strip()[:40]
         return OverlaySettings(**{k: d[k] for k in {f.name for f in fields(OverlaySettings)}})
 

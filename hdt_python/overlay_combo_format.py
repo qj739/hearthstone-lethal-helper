@@ -505,6 +505,15 @@ def build_lethal_combo_lines(checker: "LethalChecker") -> List[str]:
     if local is None:
         return []
 
+    if order == "free_interleave":
+        labels = list(getattr(checker, "_overlay_free_interleave_labels", None) or [])
+        if labels:
+            lines = ["⚔ 斩杀步骤", "（攻击穿插法术）"]
+            for i, step in enumerate(labels, 1):
+                lines.append(f"{i}. {step}")
+            lines.append(f"{len(labels) + 1}. 其余随从/武器攻击（先解嘲再打脸）")
+            return lines
+
     if not seq and not hp_name:
         attack_steps = attack_phase_step_labels(checker)
         et_face = checker.overlay_end_turn_face_for_display()

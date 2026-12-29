@@ -81,6 +81,7 @@ class OverlaySettingsWindow:
         self._build_appearance_tab(notebook)
         self._build_content_tab(notebook)
         self._build_window_tab(notebook)
+        self._build_calc_tab(notebook)
 
         footer = ttk.Frame(body)
         footer.pack(fill="x", pady=(12, 0))
@@ -205,6 +206,24 @@ class OverlaySettingsWindow:
 
         console_var.trace_add("write", lambda *_: _sync_console())
 
+    def _build_calc_tab(self, notebook) -> None:
+        tab = ttk.Frame(notebook, padding=12)
+        notebook.add(tab, text="计算")
+        tab.columnconfigure(0, weight=1)
+
+        self._bool(tab, "interleave_search", "搜索「随从攻击穿插法术」的斩杀", 0)
+        ttk.Label(
+            tab,
+            text=(
+                "常规搜索是整段「先法后攻 / 先攻后法」。没找到斩杀时，\n"
+                "再在限定时间内试任意穿插顺序（如随从先打脸，再用法术牺牲它给队友加攻）。\n"
+                "找到就采用；超时没找到则保留常规结果，不会因此误报。"
+            ),
+            foreground="#666",
+            justify="left",
+        ).grid(row=1, column=0, sticky="w", pady=(0, 8))
+        self._scale(tab, "interleave_search_sec", "穿插搜索时间上限 (秒)", 1, 10, 2)
+
     def _collect(self) -> OverlaySettings:
         data = {}
         for key, var in self._vars.items():
@@ -213,7 +232,10 @@ class OverlaySettingsWindow:
             val = var.get()
             if key == "console_refresh_sec":
                 data[key] = float(val) / 10.0
-            elif key in ("opacity", "scale_percent", "offset_x", "offset_y", "refresh_ms"):
+            elif key in (
+                "opacity", "scale_percent", "offset_x", "offset_y", "refresh_ms",
+                "interleave_search_sec",
+            ):
                 data[key] = int(val)
             else:
                 data[key] = val

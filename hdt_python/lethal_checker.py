@@ -1173,6 +1173,7 @@ class LethalChecker:
         "_overlay_spell_note",
         "_overlay_mana_budget",
         "_overlay_mana_spent",
+        "_overlay_free_interleave_labels",
     )
 
     def overlay_spell_resolving(self) -> bool:
@@ -1235,6 +1236,7 @@ class LethalChecker:
         self._overlay_best_seq = []
         self._overlay_best_hp_name = None
         self._overlay_best_order = "spell_first"
+        self._overlay_free_interleave_labels = []
         self._overlay_face_computed = False
         self._overlay_incomplete = False
         self._overlay_pure_board_face = 0
@@ -4531,6 +4533,66 @@ class LethalChecker:
                             hero_power_name=note_hp_name,
                         )
 
+        # 主搜索（整段先法后攻 / 先攻后法）没找到确定斩杀：限时（设置项，默认 3 秒）试任意穿插顺序
+        self._overlay_free_interleave_labels = []
+        best_sure = (
+            effective_hp > 0
+            and best_total >= effective_hp
+            and (best_prob is None or best_prob >= 1.0)
+        )
+        if not best_sure and not self._lethal_budget_expired():
+            fi_line = self._try_free_interleave(
+                hand_spells=hand_spells,
+                sequences=sequences,
+                fighters=fighters,
+                base_enemy_minions=base_enemy_minions,
+                spell_mult=spell_mult,
+                defender_shield=defender_shield,
+                available_mana=available_mana,
+                charges=charges,
+                effective_hp=effective_hp,
+                hero_hp=hero_hp,
+                player_id=player_id,
+                hp_budget=hp_budget,
+                direct_face=direct_face,
+            )
+            if fi_line is not None:
+                from .free_interleave import ORDER_FREE_INTERLEAVE
+
+                (
+                    total, minion_face, weapon_face, spell_face,
+                    hero_power_face, hero_buff_face, line_ls, line_armor,
+                    battlecry_face,
+                ) = self._unpack_face_outcome(fi_line.outcome)
+                note = self._format_free_interleave_note(fi_line)
+                best_score = float(total - max(0, line_ls) - max(0, line_armor))
+                best_prob = 1.0
+                best_plan = None
+                best_total = display_total = total
+                best_board = display_board = minion_face
+                best_weapon_board = display_weapon_board = weapon_face
+                best_spell_face = display_spell_face = spell_face
+                best_battlecry_face = display_battlecry_face = battlecry_face
+                best_hero_power_face = display_hero_power_face = hero_power_face
+                best_hero_buff_face = display_hero_buff_face = hero_buff_face
+                best_lifesteal_heal = line_ls
+                best_deathrattle_armor = line_armor
+                best_note = display_note = note
+                best_seq = display_seq = list(fi_line.seq)
+                best_order = display_order = ORDER_FREE_INTERLEAVE
+                best_hp_name = display_hp_name = None
+                display_plan = None
+                best_mana_spent = display_mana_spent = self._estimate_line_mana_spent(
+                    player_id, available_mana, seq=best_seq,
+                    hero_power_name=None, hand_charges=charges,
+                )
+                display_score = best_score
+                # 已不在 direct_prefix 结构里：整条线就是 best_seq
+                direct_face = 0
+                direct_prefix = []
+                direct_mana = 0
+                self._overlay_free_interleave_labels = list(fi_line.labels)
+
         floor_total, floor_board, floor_weapon, floor_hp = (
             self._overlay_board_floor_outcome(
                 pure_immediate=pure_immediate,
@@ -5348,6 +5410,121 @@ class LethalChecker:
                     best_det = suffix_det
 
         return best_outcome, best_det
+
+    def _try_free_interleave(
+        self,
+        *,
+        hand_spells,
+        sequences: List,
+        fighters: List[dict],
+        base_enemy_minions: List[dict],
+        spell_mult: int,
+        defender_shield: bool,
+        available_mana: int,
+        charges: List,
+        effective_hp: int,
+        hero_hp: Optional[int],
+        player_id: int,
+        hp_budget: int,
+        direct_face: int = 0,
+    ):
+        """主搜索没斩杀时的通用穿插深搜（限时见设置，默认 3 秒；结果按局面缓存）。"""
+        from .free_interleave import (
+            FREE_INTERLEAVE_TIMEOUT_SEC,
+            cache_get,
+            cache_put,
+            free_interleave_cache_key,
+            search_free_interleave,
+        )
+
+        if not getattr(self, "free_interleave_enabled", True):
+            return None
+        if effective_hp <= 0 or not hand_spells:
+            return None
+        if not self._board_minion_attack_eids(fighters) and not any(
+            f.get("kind") in ("weapon", "hero") and f.get("attacks_left", 0) > 0
+            for f in fighters
+        ):
+            return None
+        if self._line_needs_random([], fighters):
+            return None
+        # hand_spells 是 (牌, 定义, 费用)；序列步骤是 (定义, 费用, 牌)
+        steps_all = [(defn, cost, card) for card, defn, cost in hand_spells]
+        pool = [
+            step for step in steps_all
+            if not getattr(step[0], "uses_random", False)
+            and not self._sequence_sim_needs_mc([step], fighters)
+        ]
+        hp_step = None
+        hp_name = None
+        if has_usable_hero_power(
+            self.game_state, player_id, hp_budget,
+            next_turn=self._hero_power_next_turn(),
+        ):
+            row = usable_hero_power(
+                self.game_state, player_id, hp_budget,
+                next_turn=self._hero_power_next_turn(),
+            )
+            if row is not None and hero_power_should_inline_in_sequence(row[1]):
+                hp_ent, hp_defn, hp_cost = row
+                if not getattr(hp_defn, "uses_random", False):
+                    hp_step = (hp_defn, hp_cost, hp_ent)
+                    hp_name = hp_defn.name
+        if not pool and hp_step is None:
+            return None
+        # 粗剪：整段线的乐观上界 + 「每个攻击者在被牺牲/AOE 前多打一轮」都够不着，就不搜
+        # （上界不含技能，有技能时不剪）
+        if hp_step is None and sequences:
+            upper = self._estimate_combo_line_upper(
+                sequences[0], fighters,
+                player_id=player_id, spell_mult=spell_mult,
+                defender_shield=defender_shield,
+                extra_spell_face=direct_face,
+            )
+            slack = sum(
+                int(f.get("atk", 0) or 0) * int(f.get("attacks_left", 0) or 0)
+                for f in fighters
+                if int(f.get("health", 0) or 0) > 0
+            )
+            if upper + slack < effective_hp:
+                return None
+        key = free_interleave_cache_key(
+            pool=pool, fighters=fighters, enemy=base_enemy_minions,
+            mana=available_mana, shield=defender_shield,
+            effective_hp=effective_hp, charges=charges, hero_power_step=hp_step,
+        )
+        hit, cached = cache_get(self, key)
+        if hit:
+            return cached
+        line = search_free_interleave(
+            self,
+            pool=pool,
+            fighters=fighters,
+            enemy=base_enemy_minions,
+            spell_mult=spell_mult,
+            defender_shield=defender_shield,
+            mana=available_mana,
+            charges=charges,
+            effective_hp=effective_hp,
+            hero_hp=hero_hp,
+            player_id=player_id,
+            hero_power_step=hp_step,
+            hero_power_name=hp_name,
+            timeout=float(
+                getattr(self, "free_interleave_timeout", FREE_INTERLEAVE_TIMEOUT_SEC)
+            ),
+        )
+        cache_put(self, key, line)
+        return line
+
+    def apply_search_settings(self, settings) -> None:
+        """从 Overlay 设置读取穿插搜索开关与时限（秒）。"""
+        self.free_interleave_enabled = bool(getattr(settings, "interleave_search", True))
+        self.free_interleave_timeout = float(getattr(settings, "interleave_search_sec", 3) or 3)
+
+    def _format_free_interleave_note(self, line) -> str:
+        steps = " → ".join(line.labels)
+        return f"穿插:{steps} → 其余攻击"
 
     _simulate_faceless_interleaved_outcome = _simulate_attack_interleaved_outcome
     _faceless_interleave_subsets = _attack_interleave_subsets

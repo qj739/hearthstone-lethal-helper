@@ -194,6 +194,8 @@ class HearthstoneTracker:
 
     def _on_overlay_settings_changed(self, settings: OverlaySettings) -> None:
         self.overlay_settings = settings
+        if getattr(self, "lethal_checker", None) is not None:
+            self.lethal_checker.apply_search_settings(settings)
         if self.overlay:
             self.overlay.apply_settings(settings)
         if self.combo_overlay:
@@ -237,6 +239,7 @@ class HearthstoneTracker:
 
         # 斩杀检测器
         self.lethal_checker = LethalChecker(self.game_state)
+        self.lethal_checker.apply_search_settings(self.overlay_settings)
 
         # 注册事件处理器
         self._setup_event_handlers()

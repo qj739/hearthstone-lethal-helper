@@ -119,7 +119,9 @@ def apply_single_attack(fighter: dict, taunt: dict) -> int:
         if damage_dealt > 0 and fighter.get("poisonous"):
             taunt["health"] = 0
 
-    if damage_dealt > 0 and taunt.get("poisonous"):
+    if fighter.get("hero_immune_on_attack"):
+        pass  # 攻击时免疫：不受反击（含剧毒）
+    elif damage_dealt > 0 and taunt.get("poisonous"):
         fighter["health"] = 0
     elif taunt.get("atk", 0) > 0 and damage_dealt > 0:
         if fighter.get("shield"):

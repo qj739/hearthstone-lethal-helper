@@ -253,6 +253,14 @@ class ActionReconciler:
         local, opp = gs.local_player_id, gs.opponent_player_id
         actor = gs.get_entity(pending["actor_eid"])
         defn = cost = None
+        from .board_damage import entity_zone
+
+        if (
+            getattr(actor, "cardtype", None) == "LOCATION"
+            and entity_zone(actor) == "HAND"
+        ):
+            # 从手牌放下地标：只是上场，本身没有效果（效果在之后「使用」地标时结算）
+            return "location_placed"
         if getattr(actor, "cardtype", None) == "HERO_POWER":
             row = usable_hero_power(gs, local, 10**6)
             if row is not None and getattr(row[0], "entity_id", None) == actor.entity_id:
@@ -384,7 +392,7 @@ class ActionReconciler:
             if reborn_here(f):
                 continue  # 原实体已死；复生体本回合不能攻击，不计入
             if eid is not None and int(eid) in before_ids:
-                atk_sum += int(f.get("atk", 0) or 0)
+                atk_sum += int(f.get("atk", 0) or 0) - int(f.get("redirect_atk_delta", 0) or 0)
                 hp_sum += int(f.get("health", 0) or 0)
             elif not (body_card_id and f.get("card_id") == body_card_id):
                 # 只比本回合能攻击的新召唤（冲锋 / 突袭，如 DK 技能的食尸鬼）；

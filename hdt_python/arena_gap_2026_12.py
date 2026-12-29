@@ -749,6 +749,29 @@ def _apply_gem_thrower(t, f, *, mult=1, card=None, finale_active=False, gs=None,
     )
 
 
+def _bc_azerite_snake(t, f, *, gs=None, player_id=None, **_kw):
+    """艾泽里特蛇（发掘宝藏）：战吼——你的英雄从敌方英雄处偷取 10 点生命值。
+
+    实战 2026-12-28：敌方英雄生命上限 30→20、我方 30→40。是扣生命上限，不是伤害：
+    不吃护甲、不吃英雄圣盾。敌方剩余生命 ≤10 时直接死亡（护甲也救不了）。
+    按回合开始时的敌方血量判断（同回合先打的伤害只会让它更容易致死，不会多算）。
+    """
+    steal = 10
+    face = steal
+    try:
+        if gs is not None and player_id is not None:
+            opp = gs.opponent_player_id if player_id == gs.local_player_id else gs.local_player_id
+            hero = gs.get_hero(opp) if opp is not None else None
+            if hero is not None:
+                hp = int(hero.current_health or 0)
+                armor = int(hero.tags.get("ARMOR", 0) or 0)
+                if 0 < hp <= steal:
+                    face = hp + armor
+    except Exception:
+        face = steal
+    return SpellApplyResult(direct_face_damage=face)
+
+
 _BATTLECRIES = [
     ("RLK_958", 1, "骷髅帮手", _bc(_bc_buff_undead_attack), False),
     ("WORK_002", 2, "忙碌机器人", _bc(_bc_busybot), False),
@@ -762,6 +785,8 @@ _BATTLECRIES = [
     ("BE_781t12", 7, "腐臭吞噬者", _bc(_bc_destroy_enemy), False),
     # 实战 2026-12-27：滑行者巨怪 + 1 费垫费 + 宝石投掷者压轴 10 点随机伤害可斩杀，旧版未建模
     ("DEEP_029", 3, "穴居人宝石投掷者", _apply_gem_thrower, True),
+    # 用户反馈（2026-12-29）：发掘宝藏艾泽里特蛇偷 10 血没算
+    ("WW_001t25", 4, "艾泽里特蛇", _bc(_bc_azerite_snake), False),
 ]
 
 # 突袭身材（本回合可攻击随从解嘲）；长臂执法者 / 神秘动物饲养员另有条件加攻实现（见上）

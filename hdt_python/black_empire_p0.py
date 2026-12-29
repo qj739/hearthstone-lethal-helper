@@ -62,8 +62,6 @@ _BE_SPELL_OVERRIDES: Dict[str, _SpellSpec] = {
     "BE_153": _SpellSpec("enemy_aoe", 1),
     # 起源大厅：吸血 8 点分摊
     "BE_183": _SpellSpec("random_split_enemies", 8, uses_random=True),
-    # 冷暗虚空：随从 4 + 邻 2 → v1 仅主目标 4
-    "BE_284": _SpellSpec("minion_direct", 4, note="邻接2伤v1仅主目标"),
     # 凶煞降临：消灭随从
     "BE_325": _SpellSpec("destroy_enemy"),
     # 力量展现：3 伤 / 有护甲则消灭 → v1 3 伤随从
@@ -114,7 +112,8 @@ _BE_BC_OVERRIDES: Dict[str, _SpellSpec] = {
 _CUSTOM_SPELL_IDS = frozenset({
     "BE_222",  # 古言术：现 — 召唤 5/5 吸血
     "BE_265",  # 合围 — 五只 3/1 突袭
-    "BE_554",  # 轰炸 — 消灭随机 + 脸 3（机械复读 v1 一次）
+    "BE_554",  # 轰炸 — 随机消灭 + 打脸 3；控制机械（发光）重复一次
+    "BE_284",  # 冷暗虚空 — 主目标 4 + 相邻 2
     "BE_730",  # 发条群猪 — 两只 1/1 冲锋
     "BE_013t1",  # 克苏恩的愤怒
     "BE_013t2",  # 克苏恩的领域
@@ -488,13 +487,94 @@ def _apply_watch_over(
     return total
 
 
-def _apply_bombardment(
-    t, f, *, mult=1, enemy_shield=False, spell_power=0, rng=None, **_kw,
+def _apply_cold_void(
+    t, f, *, mult=1, enemy_shield=False, spell_power=0, card=None, **_kw,
 ) -> SpellApplyResult:
-    _apply_optimal_destroy_enemy(t, f, mult=mult, enemy_shield=enemy_shield, **_kw)
+    """冷暗虚空：对一个随从造成 4 点伤害，并对其相邻的随从造成 2 点伤害。
+
+    相邻按敌方场上位置（zone_pos）。目标可以是非嘲讽随从（夹在两个嘲讽中间时一次打三个）。
+    实战 2026-12-28 对账：旧版只算主目标 4 伤，相邻随从 2 伤没算（库区守卫 5→3、两个 1 血随从被打死）。
+    """
+    from .combat_sim import project_board_face_after_spell, unit_is_dormant
+    from .spell_board import (
+        _apply_damage_to_unit,
+        _iter_spell_minion_target_indices,
+        _remove_dead_taunts,
+        _untargetable,
+        forced_spell_target,
+    )
+
+    main = _sd(4, mult=mult, spell_power=spell_power)
+    side = _sd(2, mult=mult, spell_power=spell_power)
+
+    def living(ts):
+        return [
+            u for u in ts
+            if u.get("kind") != "hero" and int(u.get("health", 0) or 0) > 0
+            and "health" in u and not unit_is_dormant(u)
+        ]
+
+    def cast(ts, fs, idx):
+        tgt = ts[idx]
+        row = sorted(living(ts), key=lambda u: int(u.get("zone_pos", 0) or 0))
+        pos = next((k for k, u in enumerate(row) if u is tgt), None)
+        neighbors = []
+        if pos is not None:
+            if pos > 0:
+                neighbors.append(row[pos - 1])
+            if pos + 1 < len(row):
+                neighbors.append(row[pos + 1])
+        heal = face = 0
+        h, fc, _ = _apply_damage_to_unit(tgt, main, taunts=ts, fighters=fs, enemy_shield=enemy_shield)
+        heal += h
+        face += fc
+        for u in neighbors:
+            h, fc, _ = _apply_damage_to_unit(u, side, taunts=ts, fighters=fs, enemy_shield=enemy_shield)
+            heal += h
+            face += fc
+        _remove_dead_taunts(ts)
+        return SpellApplyResult(opponent_lifesteal_heal=heal, direct_face_damage=face)
+
+    if forced_spell_target(card) is not None:
+        cands = _iter_spell_minion_target_indices(t, card=card)
+    else:
+        cands = [
+            i for i, u in enumerate(t)
+            if u.get("kind") != "hero" and int(u.get("health", 0) or 0) > 0 and "health" in u
+            and not unit_is_dormant(u) and not _untargetable(u, card)
+        ]
+    best, best_score = None, -1
+    for i in cands:
+        ts, fs = deepcopy(t), deepcopy(f)
+        r = cast(ts, fs, i)
+        score = int(r.direct_face_damage or 0) + (project_board_face_after_spell(ts, fs, enemy_shield) or 0)
+        if score > best_score:
+            best, best_score = i, score
+    if best is None:
+        return SpellApplyResult()
+    return cast(t, f, best)
+
+
+def _apply_bombardment(
+    t, f, *, mult=1, enemy_shield=False, spell_power=0, rng=None, card=None, **_kw,
+) -> SpellApplyResult:
+    """轰炸：随机消灭一个敌方随从并对敌方英雄造成 3 点伤害；控制机械时重复一次。
+
+    「控制机械」以手牌发光（POWERED_UP）为准。3 点固定打英雄（不是可选目标）。
+    实战 2026-12-28：发光时消灭两个随从、打脸 3+3；旧版只算一次、且 3 点会挑目标。
+    """
+    from .spell_board import _apply_random_destroy_enemy_minions, apply_divine_shield_to_hits
+
+    times = 2 if hand_effect_active(card) else 1
     dmg = _sd(3, mult=mult, spell_power=spell_power)
-    return _apply_optimal_single_target_damage(
-        t, f, dmg, enemy_shield=enemy_shield, spell_power=0,
+    hits = []
+    for _ in range(times):
+        _apply_random_destroy_enemy_minions(t, f, count=max(int(mult), 1), rng=rng)
+        hits.append(dmg)
+    face = apply_divine_shield_to_hits(hits, enemy_shield)
+    return SpellApplyResult(
+        direct_face_damage=face,
+        broke_enemy_hero_shield=bool(enemy_shield and dmg > 0),
     )
 
 
@@ -676,6 +756,7 @@ def _register_custom_spells(zh: dict, cards: dict) -> None:
         (("BE_222",), 5, "古言术：现", _apply_elder_manifest, False),
         (("BE_265",), 6, "合围", _apply_encircle, False),
         (("BE_554",), 5, "轰炸", _apply_bombardment, True),
+        (("BE_284",), 3, "冷暗虚空", _apply_cold_void, False),
         (("BE_730",), 2, "发条群猪", _apply_clockwork_boars, False),
         (("BE_013t1",), 0, "克苏恩的愤怒", _apply_cthun_wrath, True),
         (("BE_013t2",), 2, "克苏恩的领域", _apply_cthun_domain, True),  # 随机两个随从

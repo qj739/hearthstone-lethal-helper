@@ -850,6 +850,43 @@ def _apply_direct_face(damage: int, enemy_shield: bool) -> SpellApplyResult:
     )
 
 
+# 我方随从被自己的伤害打死后亡语对我方有利（萨恩诺斯巨兽：我方随从 +3 攻）：单体伤害可考虑点自己
+FRIENDLY_SACRIFICE_DR_IDS = frozenset({"BE_749"})
+
+
+def damage_friendly_minion(
+    unit: dict, amount: int, *, taunts: List[dict], fighters: List[dict], enemy_shield: bool,
+    rng: Optional[random.Random] = None,
+) -> int:
+    """伤害我方随从（圣盾挡一次），打死时结算复生 / 亡语。返回亡语打脸伤害。"""
+    from .board_damage import cap_hit_damage
+    from .deathrattle import resolve_minion_death
+
+    if amount <= 0 or int(unit.get("health", 0) or 0) <= 0:
+        return 0
+    if unit.get("shield"):
+        unit["shield"] = False
+        return 0
+    unit["health"] = int(unit.get("health", 0) or 0) - cap_hit_damage(unit, amount)
+    if unit["health"] > 0:
+        return 0
+    dr = resolve_minion_death(unit, taunts, fighters, enemy_shield=enemy_shield, rng=rng)
+    _remove_dead_taunts(taunts)
+    return int(getattr(dr, "face_damage", 0) or 0)
+
+
+def _friendly_sacrifice_indices(fighters: List[dict], amount: int) -> List[int]:
+    """能被 amount 点伤害打死、且亡语对我方有利的我方随从。"""
+    out = []
+    for i, u in enumerate(fighters):
+        if u.get("kind") != "minion" or (u.get("card_id") or "") not in FRIENDLY_SACRIFICE_DR_IDS:
+            continue
+        hp = int(u.get("health", 0) or 0)
+        if 0 < hp <= amount and not u.get("shield"):
+            out.append(i)
+    return out
+
+
 def _apply_optimal_single_target_damage(
     taunts: List[dict],
     fighters: List[dict],
@@ -870,9 +907,24 @@ def _apply_optimal_single_target_damage(
         empty = SpellApplyResult()
         return (empty, ("hero",)) if return_primary_key else empty
 
+    own_idx = forced_friendly_fighter_index(_kw.get("card"), fighters)
+    if own_idx is not None:
+        face = damage_friendly_minion(
+            fighters[own_idx], amount, taunts=taunts, fighters=fighters, enemy_shield=enemy_shield,
+        )
+        res = SpellApplyResult(direct_face_damage=face)
+        return (res, ("friendly", own_idx)) if return_primary_key else res
+
     best_score = -1
     best_face_hit = False
     best_minion_idx: Optional[int] = None
+    best_own_idx: Optional[int] = None
+
+    def _score_own(j: int) -> int:
+        ts = deepcopy(taunts)
+        fs = deepcopy(fighters)
+        face = damage_friendly_minion(fs[j], amount, taunts=ts, fighters=fs, enemy_shield=enemy_shield)
+        return face + project_board_face_after_spell(ts, fs, enemy_shield)
 
     def _score(hit_face: bool, minion_idx: Optional[int]) -> int:
         ts = deepcopy(taunts)
@@ -907,9 +959,25 @@ def _apply_optimal_single_target_damage(
             best_face_hit = False
             best_minion_idx = i
 
+    if forced_spell_target(_kw.get("card")) is None:
+        for j in _friendly_sacrifice_indices(fighters, amount):
+            s = _score_own(j)
+            if s > best_score:
+                best_score = s
+                best_face_hit = False
+                best_minion_idx = None
+                best_own_idx = j
+
     if best_score < 0:
         empty = SpellApplyResult()
         return (empty, ("hero",)) if return_primary_key else empty
+
+    if best_own_idx is not None:
+        face = damage_friendly_minion(
+            fighters[best_own_idx], amount, taunts=taunts, fighters=fighters, enemy_shield=enemy_shield,
+        )
+        res = SpellApplyResult(direct_face_damage=face)
+        return (res, ("friendly", best_own_idx)) if return_primary_key else res
 
     if best_face_hit:
         res = _apply_direct_face(amount, enemy_shield)

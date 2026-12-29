@@ -27,6 +27,10 @@ class DrKind(str, Enum):
     SLEEP_OTHER_MINIONS = "sleep_other_minions"
     # 随机消灭一个敌方（从死者视角）随从：黑曜石雕像
     DESTROY_RANDOM_ATTACKER = "destroy_random_attacker"
+    # 死者一方其他随从 +amount 攻（萨恩诺斯巨兽拼装部分：使你的随从获得 +3 攻击力）
+    BUFF_OWN_SIDE_ATK = "buff_own_side_atk"
+    # 死者一方其他同名随从 +amount/+amount（瓦格里勇士：使你的其他瓦格里勇士获得 +1/+1）
+    BUFF_SAME_CARD_SIDE = "buff_same_card_side"
 
 
 @dataclass(frozen=True)
@@ -105,6 +109,11 @@ DEATHRATTLE_BY_CARD: Dict[str, DeathrattleDef] = {
     "CORE_SW_068": DeathrattleDef(DrKind.ENEMY_ARMOR, amount=8),
     # 冰雕（冷酷严冬一次清 4 个：对手 +16 护甲，2026-12 实战）
     "VAC_305t": DeathrattleDef(DrKind.ENEMY_ARMOR, amount=4),
+    # 萨恩诺斯巨兽：亡语随机召唤两个 1 费随从（本回合不能攻击，不计）& 你的随从 +3 攻。
+    # 实战 2026-12-28：死后我方每个随从 +3 攻（含刚召唤的）。用户要求：可用甜筒殡淇淋等点死它给队友加攻
+    "BE_749": DeathrattleDef(DrKind.BUFF_OWN_SIDE_ATK, amount=3),
+    # 瓦格里勇士（火焰试炼）：亡语使其他瓦格里勇士 +1/+1。实战 2026-12-28：冷暗虚空打死两个，剩下的 +2/+2
+    "TTN_470t": DeathrattleDef(DrKind.BUFF_SAME_CARD_SIDE, amount=1),
     # 硬壳甲虫
     "LOOT_413": DeathrattleDef(DrKind.ENEMY_ARMOR, amount=3),
     "CORE_LOOT_413": DeathrattleDef(DrKind.ENEMY_ARMOR, amount=3),
@@ -376,6 +385,27 @@ def on_minion_died(
     kind = effect.kind
     # friendly：死者是我方随从（被偷来的 / 本来就在 fighters 里），亡语效果朝对手结算
     friendly = bool(dead.get("stolen_turn")) or any(f is dead for f in fighters)
+
+    if kind == DrKind.BUFF_SAME_CARD_SIDE:
+        side = fighters if friendly else enemy_board
+        for u in side:
+            if u is dead or (u.get("card_id") or "") != cid:
+                continue
+            if int(u.get("health", 0) or 0) <= 0:
+                continue
+            u["atk"] = int(u.get("atk", 0) or 0) + effect.amount
+            u["health"] = int(u.get("health", 0) or 0) + effect.amount
+        return result
+
+    if kind == DrKind.BUFF_OWN_SIDE_ATK:
+        side = fighters if friendly else enemy_board
+        for u in side:
+            if u is dead or u.get("kind") == "hero" or u.get("kind") == "weapon":
+                continue
+            if u.get("kind") not in (None, "minion") or int(u.get("health", 0) or 0) <= 0:
+                continue
+            u["atk"] = int(u.get("atk", 0) or 0) + effect.amount
+        return result
 
     if kind == DrKind.SLEEP_OTHER_MINIONS:
         for f in fighters:

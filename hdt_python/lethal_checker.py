@@ -215,6 +215,33 @@ OVERLAY_FACE_TIMEOUT_SEC = 8.0
 MAX_HAND_SPELLS_FOR_SEARCH = 7
 
 
+NEPTULON_IDS = frozenset({"TID_712", "CORE_TID_712"})
+NEPTULON_HAND_IDS = frozenset({"TID_712t", "TID_712t2"})
+
+
+def apply_neptulon_hand_redirect(fighters: List[dict]) -> None:
+    """猎潮者耐普图隆：攻击时若控制耐普图隆之手，改为由（所有）手攻击。
+
+    实战 2026-12-29：耐普图隆攻击日斑巨龙 → 两只手（4 攻、攻击时免疫）各打 4，耐普图隆不受反击。
+    模拟：耐普图隆每次攻击 = 手的攻击力之和，且不受反击（手攻击时免疫）。手本身的攻击次数不变。
+    """
+    hands = [
+        u for u in fighters
+        if u.get("kind") == "minion" and (u.get("card_id") or "") in NEPTULON_HAND_IDS
+        and int(u.get("health", 0) or 0) > 0
+    ]
+    if not hands:
+        return
+    total = sum(int(h.get("atk", 0) or 0) for h in hands)
+    for u in fighters:
+        if u.get("kind") == "minion" and (u.get("card_id") or "") in NEPTULON_IDS:
+            # 对账比较的是牌面攻击力：记下差值，对账时扣回
+            u["redirect_atk_delta"] = total - int(u.get("atk", 0) or 0)
+            u["atk"] = total
+            u["hero_immune_on_attack"] = True
+            u["neptulon_redirect"] = True
+
+
 class LethalChecker:
     """
     斩杀检测器
@@ -1373,6 +1400,7 @@ class LethalChecker:
             "health": max(hp, 1),
             "shield": entity.tags.get("DIVINE_SHIELD", 0) == 1,
             "poisonous": entity.tags.get("POISONOUS", 0) == 1,
+            "hero_immune_on_attack": entity.tags.get("IMMUNE_WHILE_ATTACKING", 0) == 1,
             "attacks_left": swings,
             "can_face": True,
             "charge": True,
@@ -3663,6 +3691,14 @@ class LethalChecker:
 
         if opp_taunts:
             return hand_spells, [], 0, available_mana, 0, 0
+        # 我方有「点死有利」的亡语随从（萨恩诺斯巨兽）：直伤可能打自己，不能当固定打脸前缀
+        from .spell_board import FRIENDLY_SACRIFICE_DR_IDS
+        try:
+            own_ids = {(m.card_id or "") for m in self.game_state.get_board(player_id)}
+        except Exception:
+            own_ids = set()
+        if own_ids & FRIENDLY_SACRIFICE_DR_IDS:
+            return hand_spells, [], 0, available_mana, 0, 0
         combo_hand, direct_hand = partition_hand_spells_by_tier(hand_spells)
         direct_prefix, direct_face, direct_mana, direct_raw = pack_no_taunt_direct_face_spells(
             direct_hand, available_mana,
@@ -5601,6 +5637,7 @@ class LethalChecker:
                     "health": card.entity.current_health,
                     "shield": card.entity.tags.get("DIVINE_SHIELD", 0) == 1,
                     "poisonous": self._has_poisonous(card.entity),
+                    "hero_immune_on_attack": card.entity.tags.get("IMMUNE_WHILE_ATTACKING", 0) == 1,
                     "lifesteal": self._has_lifesteal(card.entity),
                     "spell_immune": entity_spell_immune(
                         card.entity, self.game_state,
@@ -5732,6 +5769,7 @@ class LethalChecker:
                     "health": ent.current_health,
                     "shield": ent.tags.get("DIVINE_SHIELD", 0) == 1,
                     "poisonous": self._has_poisonous(ent),
+                    "hero_immune_on_attack": ent.tags.get("IMMUNE_WHILE_ATTACKING", 0) == 1,
                     "lifesteal": self._has_lifesteal(ent),
                     "spell_immune": entity_spell_immune(ent, self.game_state),
                     "attacks_left": 0,
@@ -5827,6 +5865,7 @@ class LethalChecker:
                     stamp_team_spirit_bonus(h_fighter, spirit_bonus)
                 fighters.append(h_fighter)
 
+        apply_neptulon_hand_redirect(fighters)
         return fighters
 
     @staticmethod
@@ -5871,6 +5910,7 @@ class LethalChecker:
             "zone_pos": entity.tags.get("ZONE_POSITION", 0) or getattr(entity, "zone_pos", 0),
             "shield": entity.tags.get("DIVINE_SHIELD", 0) == 1,
             "poisonous": LethalChecker._has_poisonous(entity),
+            "hero_immune_on_attack": entity.tags.get("IMMUNE_WHILE_ATTACKING", 0) == 1,
             "lifesteal": LethalChecker._has_lifesteal(entity),
             "spell_immune": entity_spell_immune(entity, gs),
             "taunt": entity_has_taunt(entity, gs),
@@ -5995,10 +6035,10 @@ class LethalChecker:
             counter = cap_hit_damage(fighter, counter)
         counter_dealt = 0  # 反击实际造成的伤害（圣盾 / 免疫挡掉则为 0）
         if counter > 0:
-            if fighter.get("shield"):
+            if fighter.get("hero_immune_on_attack"):
+                pass  # 攻击时免疫（愤怒的小鸟 / 耐普图隆之手等）：不掉血、圣盾也不破、剧毒无效
+            elif fighter.get("shield"):
                 fighter["shield"] = False
-            elif fighter.get("hero_immune_on_attack"):
-                pass
             else:
                 counter_dealt = counter
                 if taunt.get("poisonous") and fighter.get("kind") == "minion":

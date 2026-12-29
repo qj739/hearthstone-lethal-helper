@@ -438,7 +438,13 @@ def attacks_per_turn(entity: "Entity", silenced: bool = False) -> int:
 
 
 def attacks_this_turn(entity: "Entity") -> int:
-    return _tag(entity, "NUM_ATTACKS_THIS_TURN")
+    """本回合已用攻击次数。EXTRA_ATTACKS_THIS_TURN：卡牌强制的攻击（猛禽狂怒召唤小鸟攻击）不占次数。
+
+    实战 2026-12-28：小鸟被法术强制攻击后 NUM_ATTACKS_THIS_TURN=1、EXTRA_ATTACKS_THIS_TURN=1，仍可突袭再攻击。
+    """
+    used = _tag(entity, "NUM_ATTACKS_THIS_TURN")
+    extra = _tag(entity, "EXTRA_ATTACKS_THIS_TURN")
+    return max(0, used - extra) if extra > 0 else used
 
 
 def effective_attacks_this_turn(

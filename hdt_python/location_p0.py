@@ -236,10 +236,30 @@ def _apply_magma_fist_rock(
     enemy_shield=False,
     **_kw,
 ) -> SpellApplyResult:
-    """魔拳岩 WW_001t11：将一个随从变为 6/7（斩杀取本回合打脸收益最大的友方）。"""
-    del taunts, enemy_shield
+    """魔拳岩 WW_001t11：将一个随从变为 6/7（斩杀取本回合打脸收益最大的友方）。
+
+    对账指定了目标（日志里实际点的随从）时按指定目标结算：友方或敌方随从都可以。
+    """
+    from .spell_board import forced_friendly_fighter_index, forced_spell_target
+
+    del enemy_shield
     new_atk = 6 * max(int(mult), 1)
     new_hp = 7 * max(int(mult), 1)
+    card = _kw.get("card")
+    forced_enemy = forced_spell_target(card)
+    if isinstance(forced_enemy, int):
+        for u in taunts:
+            if u.get("entity_id") == forced_enemy and int(u.get("health", 0) or 0) > 0:
+                u["atk"] = new_atk
+                u["health"] = new_hp
+                return SpellApplyResult()
+    own = forced_friendly_fighter_index(card, fighters)
+    if own is not None:
+        unit = dict(fighters[own])
+        unit["atk"] = new_atk
+        unit["health"] = new_hp
+        fighters[own] = unit
+        return SpellApplyResult()
     idx = _pick_set_stats_fighter_index(
         fighters, new_atk=new_atk, new_health=new_hp,
     )

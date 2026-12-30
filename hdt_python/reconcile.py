@@ -266,6 +266,13 @@ class ActionReconciler:
             if row is not None and getattr(row[0], "entity_id", None) == actor.entity_id:
                 _ent, defn, cost = row
         else:
+            from .black_empire_p0 import YSHAARJ_IDS
+
+            if (actor.card_id or "") in YSHAARJ_IDS and entity_zone(actor) == "PLAY":
+                # 场上亚煞极激活技能：只建模凝视（SubOption=0），子嗣/威力/领域不对账
+                m = re.search(r"SubOption=(-?\d+)", pending.get("line") or "")
+                if not m or int(m.group(1)) != 0:
+                    return "unmodeled"
             for ent, d, c in hand_all_board_plays(gs, local, 10**6):
                 if getattr(ent, "entity_id", None) == actor.entity_id:
                     defn, cost = d, c

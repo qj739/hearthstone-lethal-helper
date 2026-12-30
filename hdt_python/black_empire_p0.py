@@ -475,6 +475,187 @@ def board_cthun_activation_plays(gs, player_id: int, available_mana: int) -> lis
     return out
 
 
+# ---------------------------------------------------------------- 亚煞极，泰坦杀神：场上激活技能
+# 日志（2026-12-29 实战两局）：与克苏恩相同，场上的亚煞极以 zone=PLAY 被「打出」= 激活技能，
+# SubOption 0~3 对应技能 1~4：凝视 / 子嗣 / 威力 / 领域（ACTIVATABLE_MINION_ABILITY_USED_n）。
+# - 每次激活占一次行动（NUM_ATTACKS_THIS_TURN +1）；每回合第一次激活后 +1 次额外行动
+#   （EXTRA_ATTACKS_THIS_TURN=1，TAG_SCRIPT_DATA_NUM_4=1 记本回合已给过），一回合最多激活两项
+# - 4 项没用完前不能攻击（board_damage.is_titan_blocked）；本回合用完最后一项且还剩行动 → 可攻击
+# - 高亮（本局为随从花过 30 费）打出时免疫一回合：凝视时被攻击不掉血、剧毒 / 吸血都无效
+# 斩杀建模：凝视（迫使所有敌方随从攻击亚煞极清嘲讽，亡语照常触发）；只剩一项技能时
+# 「用掉它再攻击」（威力加相邻随从身材；子嗣随机召唤、领域减费不计）。
+YSHAARJ_IDS = frozenset({"BE_784"})
+_YSHAARJ_ABILITY_TOKENS = {
+    1: ("BE_784t1",),  # 凝视
+    2: ("BE_784t2",),  # 子嗣
+    3: ("BE_784t3",),  # 威力
+    4: ("BE_784t4",),  # 领域
+}
+_YSHAARJ_GAZE = 1
+_YSHAARJ_MIGHT = 3
+
+
+def _yshaarj_actions_left(ent) -> int:
+    t = ent.tags
+    used = int(t.get("NUM_ATTACKS_THIS_TURN", 0) or 0)
+    extra = int(t.get("EXTRA_ATTACKS_THIS_TURN", 0) or 0)
+    return max(0, 1 + extra - used)
+
+
+def _yshaarj_actions_after_one(ent) -> int:
+    """激活一项技能后还剩几次行动（本回合第一次激活会补 1 次）。"""
+    bonus = 0 if int(ent.tags.get("TAG_SCRIPT_DATA_NUM_4", 0) or 0) == 1 else 1
+    return max(0, _yshaarj_actions_left(ent) - 1 + bonus)
+
+
+def _yshaarj_remaining(gs, player_id: int, ent) -> set:
+    out = set()
+    for n, tokens in _YSHAARJ_ABILITY_TOKENS.items():
+        if int(ent.tags.get(f"ACTIVATABLE_MINION_ABILITY_USED_{n}", 0) or 0) == 1:
+            continue
+        if any(
+            int(e.tags.get("LITERALLY_UNPLAYABLE", 0) or 0) == 1
+            for e in _cthun_ability_entities(gs, player_id, tokens)
+        ):
+            continue
+        out.add(n)
+    return out
+
+
+def _yshaarj_can_activate(ent) -> bool:
+    t = ent.tags
+    if (t.get("ZONE") or getattr(ent, "zone", None)) != "PLAY":
+        return False
+    if int(getattr(ent, "current_health", 1) or 0) <= 0:
+        return False
+    if int(t.get("SILENCED", 0) or 0) == 1 or int(t.get("FROZEN", 0) or 0) == 1:
+        return False
+    return _yshaarj_actions_left(ent) > 0
+
+
+def _yshaarj_fighter(f, card):
+    eid = getattr(card, "entity_id", None)
+    return next(
+        (u for u in f if u.get("kind") == "minion" and u.get("entity_id") == eid), None,
+    )
+
+
+def _yshaarj_unlock_attack(f, card, gs, player_id, *, used_now: int) -> None:
+    """这次激活用掉的是最后一项技能、且还剩行动 → 亚煞极本回合可以攻击。"""
+    if gs is None or player_id is None:
+        return
+    if _yshaarj_remaining(gs, player_id, card) - {used_now}:
+        return
+    left = _yshaarj_actions_after_one(card)
+    u = _yshaarj_fighter(f, card)
+    if left <= 0 or u is None or int(u.get("health", 0) or 0) <= 0:
+        return
+    u["attacks_left"] = min(left, 1)
+    u["can_face"] = True
+
+
+def _apply_yshaarj_gaze(t, f, *, card=None, gs=None, player_id=None, **_kw) -> SpellApplyResult:
+    """亚煞极的凝视：所有敌方随从（从左到右）依次攻击亚煞极。"""
+    from .combat_sim import unit_is_dormant
+    from .spell_board import _apply_damage, _remove_dead_taunts
+
+    if card is None:
+        return SpellApplyResult()
+    tags = card.tags
+    me = _yshaarj_fighter(f, card)
+    y_atk = int(getattr(card, "atk", 0) or tags.get("ATK", 0) or 0)
+    y_hp = int(getattr(card, "current_health", 0) or 0)
+    if y_hp <= 0:
+        y_hp = int(tags.get("HEALTH", 0) or 0) - int(tags.get("DAMAGE", 0) or 0)
+    if me is not None:
+        y_atk = int(me.get("atk", y_atk) or 0)
+        y_hp = int(me.get("health", y_hp) or 0)
+    # 免疫：被攻击不掉血，剧毒 / 吸血也不生效
+    y_immune = int(tags.get("IMMUNE", 0) or 0) == 1
+    y_shield = bool(me.get("shield")) if me is not None else int(tags.get("DIVINE_SHIELD", 0) or 0) == 1
+    heal = 0
+    order = sorted(
+        (
+            u for u in t
+            if u.get("kind") != "hero" and "health" in u
+            and int(u.get("health", 0) or 0) > 0 and not unit_is_dormant(u)
+        ),
+        key=lambda u: int(u.get("zone_pos", 0) or 0),
+    )
+    for u in order:
+        if y_hp <= 0:
+            break
+        if int(u.get("health", 0) or 0) <= 0:
+            continue
+        hit = int(u.get("atk", 0) or 0)
+        if hit > 0 and not y_immune:
+            if y_shield:
+                y_shield = False
+            else:
+                y_hp = 0 if u.get("poisonous") else y_hp - hit
+                if u.get("lifesteal"):
+                    heal += hit
+        _apply_damage(u, y_atk, taunts=t, fighters=f)
+    _remove_dead_taunts(t)
+    if me is not None:
+        me["health"] = max(0, y_hp)
+        me["shield"] = y_shield
+    if y_hp > 0:
+        _yshaarj_unlock_attack(f, card, gs, player_id, used_now=_YSHAARJ_GAZE)
+    return SpellApplyResult(opponent_lifesteal_heal=heal)
+
+
+def _apply_yshaarj_last_ability(t, f, *, card=None, gs=None, player_id=None, **_kw) -> SpellApplyResult:
+    """只剩一项（非凝视）技能：用掉它，亚煞极本回合就能攻击。威力：获得相邻友方随从的身材。"""
+    if card is None or gs is None or player_id is None:
+        return SpellApplyResult()
+    rem = _yshaarj_remaining(gs, player_id, card)
+    if len(rem) != 1:
+        return SpellApplyResult()
+    n = next(iter(rem))
+    me = _yshaarj_fighter(f, card)
+    if n == _YSHAARJ_MIGHT and me is not None:
+        from .board_damage import entity_zone
+
+        row = sorted(
+            (e for e in gs.get_board(player_id) if e.is_minion and entity_zone(e) == "PLAY"),
+            key=lambda e: int(e.tags.get("ZONE_POSITION", 0) or 0),
+        )
+        idx = next((k for k, e in enumerate(row) if e.entity_id == card.entity_id), None)
+        if idx is not None:
+            for k in (idx - 1, idx + 1):
+                if 0 <= k < len(row):
+                    adj = row[k]
+                    me["atk"] = int(me.get("atk", 0) or 0) + int(getattr(adj, "atk", 0) or 0)
+                    gain = int(getattr(adj, "current_health", 0) or 0)
+                    me["health"] = int(me.get("health", 0) or 0) + gain
+                    me["max_health"] = int(me.get("max_health", 0) or 0) + gain
+    _yshaarj_unlock_attack(f, card, gs, player_id, used_now=n)
+    return SpellApplyResult()
+
+
+YSHAARJ_GAZE_DEF = BoardSpellDef(
+    tuple(sorted(YSHAARJ_IDS)), 0, "亚煞极的凝视", _apply_yshaarj_gaze,
+)
+YSHAARJ_LAST_DEF = BoardSpellDef(
+    tuple(sorted(YSHAARJ_IDS)), 0, "亚煞极最后一项技能", _apply_yshaarj_last_ability,
+)
+
+
+def board_yshaarj_activation_plays(gs, player_id: int, available_mana: int) -> list:
+    """场上亚煞极可激活的技能（0 费）：凝视；只剩一项其他技能时「用掉再攻击」。"""
+    out = []
+    for e in gs.get_board(player_id):
+        if (e.card_id or "") not in YSHAARJ_IDS or not _yshaarj_can_activate(e):
+            continue
+        rem = _yshaarj_remaining(gs, player_id, e)
+        if _YSHAARJ_GAZE in rem:
+            out.append((e, YSHAARJ_GAZE_DEF, 0))
+        elif len(rem) == 1 and _yshaarj_actions_after_one(e) > 0:
+            out.append((e, YSHAARJ_LAST_DEF, 0))
+    return out
+
+
 def _apply_watch_over(
     t, f, *, mult=1, enemy_shield=False, rng=None, **_kw,
 ) -> SpellApplyResult:

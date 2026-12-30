@@ -804,7 +804,21 @@ def is_dormant(entity: "Entity", game_state: Optional["GameState"] = None) -> bo
     return False
 
 
+OLD_GOD_ABILITY_COUNT = 4
+
+
 def is_titan_blocked(entity: "Entity") -> bool:
+    # 上古之神（亚煞极、克苏恩、恩佐斯…带 OLD_GOD + ACTIVATABLE_MINION）：与泰坦相同，
+    # 4 项技能没全部用完前不能攻击（2026-12 全部日志里上古之神从未攻击过；亚煞极 18/21
+    # 还剩技能时被当成能打脸 18，实战 12/29 误报）。用技能占攻击次数由日志标签体现。
+    if _tag(entity, "OLD_GOD") and _tag(entity, "ACTIVATABLE_MINION"):
+        if _tag(entity, "SILENCED"):
+            return False
+        used = sum(
+            1 for n in range(1, OLD_GOD_ABILITY_COUNT + 1)
+            if _tag(entity, f"ACTIVATABLE_MINION_ABILITY_USED_{n}")
+        )
+        return used < OLD_GOD_ABILITY_COUNT
     if not _tag(entity, "TITAN"):
         return False
     used = 0

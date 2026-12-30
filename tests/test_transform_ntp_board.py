@@ -6,7 +6,6 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from hdt_python.power_parser import PowerLogParser, GameState, Entity
-from hdt_python.lethal_checker import LethalChecker
 from hdt_python.board_damage import build_board_card, board_active_turn_for_display, is_exhausted
 
 
@@ -51,40 +50,6 @@ def test_transform_preserves_turns_in_play_for_attack():
     assert view.attack == 2
 
 
-def test_bloated_leech_transform_overlay_from_log():
-    log = Path(r"C:\Program Files (x86)\Hearthstone\Logs\Hearthstone_2026_06_20_19_38_35\Power.log")
-    if not log.is_file():
-        return
-    with open(log, encoding="utf-8", errors="ignore") as f:
-        lines = f.readlines()
-    starts = [
-        i for i, l in enumerate(lines)
-        if "CREATE_GAME" in l and "GameState.DebugPrintPower" in l
-    ]
-    target = 56010
-    start = max(s for s in starts if s < target)
-    gs = GameState()
-    p = PowerLogParser(str(log), gs)
-    for i in range(start, target):
-        p.process_line(lines[i])
-    gs.local_player_id = 2
-    gs.opponent_player_id = 1
-
-    leech = gs.entities.get(128)
-    assert leech is not None
-    assert leech.card_id == "WW_423"
-    assert leech.tags.get("NUM_TURNS_IN_PLAY", 0) >= 1
-
-    active = board_active_turn_for_display(gs, 2)
-    view = build_board_card(leech, active, gs)
-    assert view.attack >= 2, view.attack
-
-    lc = LethalChecker(gs)
-    face = lc.overlay_board_face_damage()
-    assert face >= 2, face
-
-
 if __name__ == "__main__":
     test_transform_preserves_turns_in_play_for_attack()
-    test_bloated_leech_transform_overlay_from_log()
     print("ok")

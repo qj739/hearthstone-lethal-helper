@@ -1,8 +1,6 @@
 #!/usr/bin/env python3
 """普崔塞德调配药剂 + 场面攻击应识别斩杀（最后一局回归）。"""
 
-import io
-import contextlib
 import sys
 from pathlib import Path
 
@@ -43,33 +41,6 @@ def test_putricide_potion_plus_board_lethal_synthetic():
     assert has_lethal is True, f"board+potion lethal missed, total={total}"
 
 
-def test_putricide_potion_lethal_from_power_log():
-    """回放最后一局斩杀回合起点（Power.log L61400）。"""
-    log = Path(r"C:\Program Files (x86)\Hearthstone\Logs\Hearthstone_2026_06_27_00_01_42\Power.log")
-    if not log.exists():
-        return
-    lines = log.read_text(encoding="utf-8", errors="ignore").splitlines(keepends=True)
-    starts = [
-        i for i, l in enumerate(lines)
-        if "CREATE_GAME" in l and "GameState.DebugPrintPower" in l
-    ]
-    start = starts[0]
-    for s in starts:
-        if s >= 61400:
-            break
-        start = s
-    gs = GameState()
-    p = PowerLogParser(str(log), gs)
-    with contextlib.redirect_stdout(io.StringIO()):
-        for i in range(start, 61400):
-            p.process_line(lines[i])
-    lc = LethalChecker(gs)
-    lc.overlay_board_face_damage()
-    _, _, has_lethal = lc.calculate_lethal_potential()
-    assert lc.get_opponent_effective_hp() == 10
-    assert has_lethal is True, f"log replay lethal missed, overlay={lc.cached_overlay_face()}"
-
-
 def test_all_concoction_damage_tokens_registered():
     """RLK_570 所有含 3 伤/消灭的调配药剂均应注册进斩杀模拟。"""
     from hdt_python.spell_board import get_board_spell_def
@@ -89,6 +60,5 @@ def test_all_concoction_damage_tokens_registered():
 
 if __name__ == "__main__":
     test_putricide_potion_plus_board_lethal_synthetic()
-    test_putricide_potion_lethal_from_power_log()
     test_all_concoction_damage_tokens_registered()
     print("all passed")

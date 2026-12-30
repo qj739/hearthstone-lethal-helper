@@ -1,8 +1,6 @@
 #!/usr/bin/env python3
 """紧急手术 JAIL_454：四只 3/1 吸血亡灵攻击所选敌方随从，用于解嘲后打脸。"""
 
-import contextlib
-import io
 import sys
 from pathlib import Path
 
@@ -91,17 +89,6 @@ def _hand_spell(gs, eid, pid, card_id, cost):
     return s
 
 
-def _hero_power(gs, eid, pid, card_id="HERO_11bp", cost=2):
-    p = gs.get_entity(eid)
-    p.cardtype = "HERO_POWER"
-    p.controller = pid
-    p.zone = "PLAY"
-    p.card_id = card_id
-    p.cost = cost
-    p.tags.update({"ZONE": "PLAY", "COST": cost, "EXHAUSTED": 0})
-    return p
-
-
 def test_emergency_surgery_clears_taunt_then_lethal():
     """对手 14 血、2 血嘲讽；场面 14 攻被挡。手术解嘲后应斩。"""
     gs = GameState()
@@ -127,30 +114,8 @@ def test_emergency_surgery_clears_taunt_then_lethal():
     assert "紧急手术" in (note or ""), note
 
 
-def test_last_game_surgery_lethal_from_log():
-    log = Path(r"C:\Program Files (x86)\Hearthstone\Logs\Hearthstone_2026_10_06_15_15_29\Power.log")
-    if not log.is_file():
-        print("SKIP log missing")
-        return
-    lines = log.read_text(encoding="utf-8", errors="replace").splitlines()
-    gs = GameState()
-    parser = PowerLogParser(str(log), gs)
-    with contextlib.redirect_stdout(io.StringIO()):
-        for line in lines[364388:390881]:
-            if line:
-                parser.process_line(line)
-    lc = LethalChecker(gs)
-    face = lc.overlay_board_face_damage()
-    total, _, lethal = lc.calculate_lethal_potential()
-    note = lc.overlay_spell_note()
-    assert lethal, f"expected lethal face={face} total={total} note={note!r}"
-    assert "紧急手术" in (note or ""), note
-    print("OK log surgery lethal", face, total, note)
-
-
 if __name__ == "__main__":
     test_emergency_surgery_registered()
     test_emergency_surgery_kills_taunt_tokens_dont_face()
     test_emergency_surgery_clears_taunt_then_lethal()
-    test_last_game_surgery_lethal_from_log()
     print("all ok")

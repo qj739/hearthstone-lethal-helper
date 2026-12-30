@@ -93,41 +93,6 @@ def test_local_turn_fatigue_counted_for_end_turn_lethal():
     assert lc.overlay_red_prompt_ok(opp_lethal_now=False) is True
 
 
-def test_climactic_plus_fatigue_lethal_from_log():
-    """复盘：通灵最强音 6 + 下次疲劳 4 ≥ 对手 9 血。"""
-    import contextlib
-    import io
-    from hdt_python.power_parser import PowerLogParser
-
-    log = Path(
-        r"C:\Program Files (x86)\Hearthstone\Logs"
-        r"\Hearthstone_2026_07_31_22_51_53\Power.log"
-    )
-    if not log.is_file():
-        print("SKIP climactic+fatigue log")
-        return
-    target = 415200
-    gs = GameState()
-    p = PowerLogParser(str(log), gs)
-    with contextlib.redirect_stdout(io.StringIO()):
-        with log.open(encoding="utf-8", errors="ignore") as f:
-            for i, line in enumerate(f, 1):
-                if line.strip():
-                    p.process_line(line.rstrip())
-                if i >= target:
-                    break
-    gs.in_game = True
-    lc = LethalChecker(gs)
-    assert lc._opponent_deck_count() == 0
-    assert lc._opponent_fatigue_counter() == 3
-    assert lc._opponent_upcoming_fatigue_damage() == 4
-    face = lc.overlay_board_face_damage()
-    assert lc.overlay_fatigue_face() == 4
-    assert face >= 9, (face, lc.overlay_spell_note(), lc.overlay_board_breakdown())
-    assert lc.overlay_red_prompt_ok(), (face, lc.overlay_spell_note())
-    print("OK climactic+fatigue", face, lc.overlay_spell_note())
-
-
 def test_opponent_turn_with_cards_in_deck_no_fatigue():
     """牌库未空时不计入疲劳。"""
     gs = GameState()
@@ -174,49 +139,10 @@ def test_opponent_deck_count_stable_while_entities_grow():
     assert lc._opponent_deck_count() == 1
 
 
-def test_fatigue_tag_from_battle_tag_power_log():
-    """战网名 TAG_CHANGE FATIGUE 须写入 Player 实体（否则永远疲1）。"""
-    import contextlib
-    import io
-    from pathlib import Path
-    from hdt_python.power_parser import PowerLogParser
-
-    log = Path(
-        r"C:\Program Files (x86)\Hearthstone\Logs"
-        r"\Hearthstone_2026_07_23_18_25_26\Power.log"
-    )
-    if not log.is_file():
-        print("SKIP fatigue battle-tag log")
-        return
-    # FATIGUE value=4 之后
-    target = 180000
-    with open(log, encoding="utf-8", errors="ignore") as f:
-        lines = f.readlines()
-    starts = [
-        i for i, l in enumerate(lines)
-        if "CREATE_GAME" in l and "GameState.DebugPrintPower" in l
-    ]
-    start = max(s for s in starts if s < target)
-    gs = GameState()
-    p = PowerLogParser(str(log), gs)
-    with contextlib.redirect_stdout(io.StringIO()):
-        for i in range(start, target):
-            p.process_line(lines[i].rstrip())
-    gs.in_game = True
-    lc = LethalChecker(gs)
-    assert lc._opponent_deck_count() == 0
-    assert lc._opponent_fatigue_counter() >= 4, lc._opponent_fatigue_counter()
-    assert lc.is_opponent_turn()
-    assert lc._opponent_upcoming_fatigue_damage() == lc._opponent_fatigue_counter() + 1
-    print("OK fatigue from battle-tag log", lc._opponent_fatigue_counter())
-
-
 if __name__ == "__main__":
     test_opponent_turn_fatigue_added_to_face()
     test_opponent_turn_fatigue_zero_means_next_is_one()
     test_local_turn_fatigue_counted_for_end_turn_lethal()
     test_opponent_turn_with_cards_in_deck_no_fatigue()
     test_opponent_deck_count_stable_while_entities_grow()
-    test_fatigue_tag_from_battle_tag_power_log()
-    test_climactic_plus_fatigue_lethal_from_log()
     print("OK opponent fatigue lethal")

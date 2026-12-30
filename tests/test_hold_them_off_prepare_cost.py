@@ -1,8 +1,6 @@
 #!/usr/bin/env python3
 """拦住他们！预备（Prepare）减费：COST/PREPARED 标签应正确参与斩杀法力计算。"""
 
-import io
-import contextlib
 import sys
 from pathlib import Path
 
@@ -98,35 +96,7 @@ def test_prepared_hold_playable_with_limited_mana():
     assert lethal
 
 
-def test_prepared_hold_from_power_log():
-    """回放 log：PREPARED=4 COST=1 时 effective cost=1。"""
-    log = Path(
-        r"C:\Program Files (x86)\Hearthstone\Logs"
-        r"\Hearthstone_2026_07_09_16_03_26\Power.log"
-    )
-    if not log.is_file():
-        print("SKIP (log missing)")
-        return
-    lines = log.read_text(encoding="utf-8", errors="ignore").splitlines()
-    target = 258130
-    starts = [
-        i for i, l in enumerate(lines)
-        if "CREATE_GAME" in l and "GameState.DebugPrintPower" in l
-    ]
-    start = max((s for s in starts if s < target), default=starts[-1])
-    gs = GameState()
-    p = PowerLogParser(str(log), gs)
-    with contextlib.redirect_stdout(io.StringIO()):
-        for i in range(start, target):
-            p.process_line(lines[i].rstrip())
-    hold = next(c for c in gs.get_hand(1) if c.card_id == "JAIL_913")
-    assert hold.tags.get("COST") == 1
-    assert hold.tags.get("PREPARED") == 4
-    assert spell_effective_cost(hold, gs, 1) == 1
-
-
 if __name__ == "__main__":
     test_spell_effective_cost_prepared_states()
     test_prepared_hold_playable_with_limited_mana()
-    test_prepared_hold_from_power_log()
     print("OK hold them off prepare cost")

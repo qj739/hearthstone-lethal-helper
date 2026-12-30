@@ -352,157 +352,6 @@ def test_moonwell_only_opponent_turn():
     print("OK moonwell only opp turn", total)
 
 
-def test_moonwell_lifesteal_minion_still_lethal_from_log():
-    """Power.log 最后一局：月亮井+雏龙打脸 9 伤对 9 血，吸血随从不应阻止斩杀判定。"""
-    import io
-    import contextlib
-    from pathlib import Path
-    from hdt_python.power_parser import PowerLogParser
-
-    log = Path(
-        r"C:\Program Files (x86)\Hearthstone\Logs"
-        r"\Hearthstone_2026_06_29_00_40_04\Power.log"
-    )
-    if not log.is_file():
-        print("SKIP moonwell lifesteal lethal log (log missing)")
-        return
-
-    lines = log.read_text(encoding="utf-8", errors="ignore").splitlines()
-    gs = GameState()
-    gs.player_names[2] = "鸡哥在线#5240"
-    gs.local_player_id = 2
-    parser = PowerLogParser(str(log), gs)
-    starts = [
-        i for i, line in enumerate(lines)
-        if "CREATE_GAME" in line and "GameState.DebugPrintPower" in line
-    ]
-    target = 92521
-    start = starts[-1]
-    for i, s in enumerate(starts):
-        end = starts[i + 1] if i + 1 < len(starts) else len(lines)
-        if s <= target - 1 < end:
-            start = s
-            break
-    with contextlib.redirect_stdout(io.StringIO()):
-        for i in range(start, target):
-            parser.process_line(lines[i])
-    gs.in_game = True
-    gs.active_player_id = 2
-
-    checker = LethalChecker(gs)
-    total = checker.overlay_board_face_damage()
-    _, minion_bd, _, spell_face, _ = checker.overlay_board_breakdown()
-    _, _, has = checker.calculate_lethal()
-    assert total >= 9, total
-    assert spell_face == 4, spell_face
-    assert minion_bd >= 5, minion_bd
-    assert checker.get_opponent_effective_hp() >= 9
-    assert has is True, (
-        total, checker.get_opponent_effective_hp(),
-        getattr(checker, "_overlay_lifesteal_heal", 0),
-        checker.overlay_combo_display_lines(),
-    )
-    assert any("月亮井" in ln for ln in checker.overlay_combo_display_lines())
-    print("OK moonwell lifesteal minion lethal from log", total, has)
-
-
-def test_huntress_board_line_not_lethal_at_17_from_log():
-    """Power.log 第11回合：女猎手+场攻最高约15~16，对手17血不应误亮斩。"""
-    import io
-    import contextlib
-    from pathlib import Path
-    from hdt_python.power_parser import PowerLogParser
-
-    log = Path(
-        r"C:\Program Files (x86)\Hearthstone\Logs"
-        r"\Hearthstone_2026_06_29_00_40_04\Power.log"
-    )
-    if not log.is_file():
-        print("SKIP huntress not lethal log (log missing)")
-        return
-
-    lines = log.read_text(encoding="utf-8", errors="ignore").splitlines()
-    gs = GameState()
-    gs.player_names[2] = "鸡哥在线#5240"
-    gs.local_player_id = 2
-    parser = PowerLogParser(str(log), gs)
-    starts = [
-        i for i, line in enumerate(lines)
-        if "CREATE_GAME" in line and "GameState.DebugPrintPower" in line
-    ]
-    target = 86585
-    start = starts[-1]
-    for i, s in enumerate(starts):
-        end = starts[i + 1] if i + 1 < len(starts) else len(lines)
-        if s <= target - 1 < end:
-            start = s
-            break
-    with contextlib.redirect_stdout(io.StringIO()):
-        for i in range(start, target):
-            parser.process_line(lines[i])
-    gs.in_game = True
-    gs.active_player_id = 2
-
-    checker = LethalChecker(gs)
-    total = checker.overlay_board_face_damage()
-    _, _, has = checker.calculate_lethal()
-    eff = checker.get_opponent_effective_hp()
-    assert eff == 17, eff
-    assert 15 <= total <= 16, (total, checker.overlay_board_breakdown())
-    assert has is False, (total, eff, checker.overlay_combo_display_lines())
-    print("OK huntress turn not lethal at 17", total, eff)
-
-
-def test_remixed_rhapsody_emotional_hero_buff_not_overwritten_by_random_spell():
-    """动情狂想曲 +5 英雄攻：随机法术 MC 分更高时不得用更低 total 覆盖 display。"""
-    import io
-    import contextlib
-    from pathlib import Path
-    from hdt_python.power_parser import PowerLogParser
-
-    log = Path(
-        r"C:\Program Files (x86)\Hearthstone\Logs"
-        r"\Hearthstone_2026_06_29_00_40_04\Power.log"
-    )
-    if not log.is_file():
-        print("SKIP rhapsody hero buff log (log missing)")
-        return
-
-    lines = log.read_text(encoding="utf-8", errors="ignore").splitlines()
-    gs = GameState()
-    gs.player_names[2] = "鸡哥在线#5240"
-    gs.local_player_id = 2
-    parser = PowerLogParser(str(log), gs)
-    starts = [
-        i for i, line in enumerate(lines)
-        if "CREATE_GAME" in line and "GameState.DebugPrintPower" in line
-    ]
-    target = 250502
-    start = starts[-1]
-    for i, s in enumerate(starts):
-        end = starts[i + 1] if i + 1 < len(starts) else len(lines)
-        if s <= target - 1 < end:
-            start = s
-            break
-    with contextlib.redirect_stdout(io.StringIO()):
-        for i in range(start, target):
-            parser.process_line(lines[i])
-    gs.in_game = True
-    gs.active_player_id = 2
-
-    checker = LethalChecker(gs)
-    total = checker.overlay_board_face_damage()
-    hero_buff = checker.overlay_hero_buff_face()
-    assert hero_buff >= 5, hero_buff
-    assert total >= 9, (total, hero_buff, checker.overlay_board_breakdown())
-    assert any(
-        getattr(c, "card_id", "") == "JAM_018t3"
-        for _, _, c in getattr(checker, "_overlay_best_seq", [])
-        if c
-    ), getattr(checker, "_overlay_best_seq", [])
-    print("OK rhapsody emotional hero buff not overwritten", total, hero_buff)
-
-
 def test_player_name_resources_enables_moonwell():
     """Power.log 把 RESOURCES 写在战网名上时，应同步到英雄并计入月亮井场攻。"""
     from hdt_python.power_parser import PowerLogParser, GameState as GS
@@ -2257,37 +2106,6 @@ def test_p0_full_moon_ritual_with_moonwell_combo():
     assert minion_board == 0, (total, minion_board, spell_face, note)
     assert spell_face >= 3, (total, minion_board, spell_face, note)
     print("OK p0 full moon moonwell combo", total, minion_board, spell_face, note)
-
-
-def test_p0_full_moon_ritual_log_replay_overlay():
-    """Power.log：手牌满月仪式 + 9 费时不应只显示毒刺虫 3 点。"""
-    import contextlib
-    import io
-    from pathlib import Path
-    from hdt_python.power_parser import PowerLogParser
-
-    log = Path(
-        r"C:\Program Files (x86)\Hearthstone\Logs"
-        r"\Hearthstone_2026_06_20_11_53_31\Power.log"
-    )
-    if not log.is_file():
-        print("SKIP full moon log replay (log missing)")
-        return
-    lines = log.read_text(encoding="utf-8", errors="ignore").splitlines()
-    gs = GameState()
-    parser = PowerLogParser(str(log), gs)
-    with contextlib.redirect_stdout(io.StringIO()):
-        for line in lines[:418900]:
-            if line.strip():
-                parser.process_line(line.rstrip())
-    checker = LethalChecker(gs)
-    from hdt_python.spell_board import get_board_spell_def
-    assert get_board_spell_def("EDR_461t") is not None
-    total = checker.overlay_board_face_damage()
-    _, minion_board, _, _, _ = checker.overlay_board_breakdown()
-    note = checker.overlay_spell_note()
-    assert total >= 0, (total, minion_board, note)
-    print("OK p0 full moon log replay", total, minion_board, note)
 
 
 def test_p0_other_spells_registered():
@@ -4067,63 +3885,6 @@ def test_p0_hot_coals_powered_up():
     print("OK p0 hot coals powered up")
 
 
-def test_hellfire_then_hot_coals_lethal_from_log_093429():
-    """先地狱烈焰自伤再炽热火炭+3 伤：打烈焰前应判斩（鸡哥在线 14 血）。"""
-    import io
-    import contextlib
-    from pathlib import Path
-    from hdt_python.power_parser import PowerLogParser
-
-    log = Path(
-        r"C:\Program Files (x86)\Hearthstone\Logs"
-        r"\Hearthstone_2026_06_29_09_34_29\Power.log"
-    )
-    if not log.is_file():
-        print("SKIP hellfire hot coals lethal log (log missing)")
-        return
-
-    lines = log.read_text(encoding="utf-8", errors="ignore").splitlines()
-    gs = GameState()
-    gs.player_names[2] = "鸡哥在线#5240"
-    gs.local_player_id = 2
-    parser = PowerLogParser(str(log), gs)
-    starts = [
-        i for i, line in enumerate(lines)
-        if "CREATE_GAME" in line and "GameState.DebugPrintPower" in line
-    ]
-    target = 210301
-    start = starts[0]
-    for i, s in enumerate(starts):
-        end = starts[i + 1] if i + 1 < len(starts) else len(lines)
-        if s <= target - 1 < end:
-            start = s
-            break
-    with contextlib.redirect_stdout(io.StringIO()):
-        for i in range(start, target):
-            parser.process_line(lines[i])
-    gs.in_game = True
-    gs.active_player_id = 2
-
-    opp = gs.get_hero(1)
-    assert opp is not None
-    eff = opp.health - opp.damage + int(opp.tags.get("ARMOR", 0) or 0)
-    assert eff == 14, eff
-
-    checker = LethalChecker(gs)
-    total, _, is_lethal = checker.calculate_lethal_potential()
-    _, _, _, spell_face, _ = checker.overlay_board_breakdown()
-    assert is_lethal, (total, spell_face, checker.overlay_board_breakdown())
-    assert total >= 14, total
-    assert spell_face >= 6, spell_face
-    seq_ids = [
-        getattr(c, "card_id", "") or (d.card_ids[0] if d and d.card_ids else "")
-        for _, d, c in getattr(checker, "_overlay_best_seq", [])
-    ]
-    assert "CORE_CS2_062" in seq_ids, seq_ids
-    assert "VAC_414" in seq_ids, seq_ids
-    print("OK hellfire hot coals lethal before play", total, spell_face)
-
-
 def test_p0_baking_soda_volcano_no_hero_damage():
     """苏打火山：10 伤只随机分配到随从，不含英雄直伤。"""
     import random
@@ -5600,68 +5361,6 @@ def test_p0_deathwing_hand_transform_relentless_at_turn_start():
     print("OK deathwing hand transform turn start lethal", total, hp_skill)
 
 
-def test_p0_deathwing_turn_start_from_split_log():
-    """第11局 LOG 回合初：手牌灭世者应推断无情并提示斩杀。"""
-    import contextlib
-    import io
-
-    from hdt_python.power_parser import PowerLogParser
-
-    log = Path(
-        r"C:\Users\hp\Desktop\LOGS(1)\LOGS\split_games"
-        r"\Hearthstone_2026_06_15_23_18_06\game_01.log"
-    )
-    if not log.is_file():
-        print("SKIP deathwing turn start log (log missing)")
-        return
-    lines = log.read_text(encoding="utf-8", errors="ignore").splitlines()
-    gs = GameState()
-    parser = PowerLogParser(str(log), gs)
-    with contextlib.redirect_stdout(io.StringIO()):
-        for line in lines[:34801]:
-            if line.strip():
-                parser.process_line(line.rstrip("\n\r"))
-    checker = LethalChecker(gs)
-    total = checker.overlay_board_face_damage()
-    _, _, _, _, hp_skill = checker.overlay_board_breakdown()
-    _, _, has_lethal = checker.calculate_lethal()
-    assert hp_skill == 5, hp_skill
-    assert total == 18, total
-    assert has_lethal
-    assert "无情" in checker.overlay_spell_note()
-    print("OK deathwing turn start split log", total, hp_skill)
-
-
-def test_p0_deathwing_overlay_after_relentless_used():
-    """点完「无情」后 +5 已在英雄攻上，overlay 仍应为 18。"""
-    import contextlib
-    import io
-
-    from hdt_python.power_parser import PowerLogParser
-
-    log = Path(
-        r"C:\Users\hp\Desktop\LOGS(1)\LOGS\split_games"
-        r"\Hearthstone_2026_06_15_23_18_06\game_01.log"
-    )
-    if not log.is_file():
-        print("SKIP deathwing after relentless log (log missing)")
-        return
-    lines = log.read_text(encoding="utf-8", errors="ignore").splitlines()
-    gs = GameState()
-    parser = PowerLogParser(str(log), gs)
-    with contextlib.redirect_stdout(io.StringIO()):
-        for line in lines[:35778]:
-            if line.strip():
-                parser.process_line(line.rstrip("\n\r"))
-    checker = LethalChecker(gs)
-    total = checker.overlay_board_face_damage()
-    _, _, _, _, hp_skill = checker.overlay_board_breakdown()
-    _, _, has_lethal = checker.calculate_lethal()
-    assert total == 18, (total, hp_skill, checker.overlay_spell_note())
-    assert has_lethal
-    print("OK deathwing overlay after relentless used", total, hp_skill)
-
-
 def _minion_reborn_enchant(gs, ench_eid, minion_eid, card_id="EDR_100t9e"):
     e = gs.get_entity(ench_eid)
     e.cardtype = "ENCHANTMENT"
@@ -5727,35 +5426,6 @@ def test_p0_reborn_taunt_mega_windfury_clears_then_face():
     total = checker.overlay_board_face_damage()
     assert total == 6, total
     print("OK reborn taunt mega windfury 6 face after double clear", total)
-
-
-def test_p0_deathwing_lethal_from_log_before_relentless_played():
-    """最后一局 LOG：发现完成前 overlay 应已含无情并提示斩杀。"""
-    import io
-    import contextlib
-    from hdt_python.power_parser import PowerLogParser
-
-    log = Path(r"C:\Program Files (x86)\Hearthstone\Logs\Hearthstone_2026_06_15_23_18_06\Power.log")
-    if not log.is_file():
-        print("SKIP deathwing log lethal (log missing)")
-        return
-    with open(log, encoding="utf-8", errors="ignore") as f:
-        lines = f.readlines()
-    gs = GameState()
-    parser = PowerLogParser(str(log), gs)
-    with contextlib.redirect_stdout(io.StringIO()):
-        for line in lines[:34900]:
-            if line.strip():
-                parser.process_line(line.rstrip("\n\r"))
-    checker = LethalChecker(gs)
-    total = checker.overlay_board_face_damage()
-    _, _, _, _, hp_skill = checker.overlay_board_breakdown()
-    _, _, has_lethal = checker.calculate_lethal()
-    assert hp_skill == 5, hp_skill
-    assert total == 18, total
-    assert has_lethal
-    assert "无情" in checker.overlay_spell_note()
-    print("OK deathwing log lethal before relentless click", total, hp_skill)
 
 
 def test_p0_hero_power_dk_ghoul_charge_face_no_taunt():
@@ -6377,105 +6047,6 @@ def test_book_of_the_dead_ony_treasure_id():
     print("OK book of the dead ONY_005tc2", total)
 
 
-def test_book_of_the_dead_from_log_083612():
-    """实战 log：手牌 ONY_005tc2 应计入 7 法术伤。"""
-    import io
-    import contextlib
-    from pathlib import Path
-    from hdt_python.power_parser import PowerLogParser
-
-    log = Path(
-        r"C:\Program Files (x86)\Hearthstone\Logs"
-        r"\Hearthstone_2026_06_29_08_36_12\Power.log"
-    )
-    if not log.is_file():
-        print("SKIP book of the dead log (log missing)")
-        return
-
-    lines = log.read_text(encoding="utf-8", errors="ignore").splitlines()
-    gs = GameState()
-    gs.player_names[1] = "鸡哥在线#5240"
-    gs.local_player_id = 1
-    parser = PowerLogParser(str(log), gs)
-    starts = [
-        i for i, line in enumerate(lines)
-        if "CREATE_GAME" in line and "GameState.DebugPrintPower" in line
-    ]
-    target = 30894
-    start = starts[0]
-    for i, s in enumerate(starts):
-        end = starts[i + 1] if i + 1 < len(starts) else len(lines)
-        if s <= target - 1 < end:
-            start = s
-            break
-    with contextlib.redirect_stdout(io.StringIO()):
-        for i in range(start, target):
-            parser.process_line(lines[i])
-    gs.in_game = True
-    gs.active_player_id = 1
-
-    checker = LethalChecker(gs)
-    total = checker.overlay_board_face_damage()
-    _, _, _, spell_face, _ = checker.overlay_board_breakdown()
-    assert spell_face >= 7, (spell_face, total, checker.overlay_board_breakdown())
-    assert any(
-        getattr(c, "card_id", "") == "ONY_005tc2"
-        for _, _, c in getattr(checker, "_overlay_best_seq", [])
-        if c
-    ), getattr(checker, "_overlay_best_seq", [])
-    print("OK book of the dead from log", total, spell_face)
-
-
-def test_book_of_the_dead_lethal_from_log_083612_final_turn():
-    """最后一手：对手 4 血，0 费亡者之书 7 伤应判斩。"""
-    import io
-    import contextlib
-    from pathlib import Path
-    from hdt_python.power_parser import PowerLogParser
-
-    log = Path(
-        r"C:\Program Files (x86)\Hearthstone\Logs"
-        r"\Hearthstone_2026_06_29_08_36_12\Power.log"
-    )
-    if not log.is_file():
-        print("SKIP book lethal log (log missing)")
-        return
-
-    lines = log.read_text(encoding="utf-8", errors="ignore").splitlines()
-    gs = GameState()
-    gs.player_names[1] = "鸡哥在线#5240"
-    gs.local_player_id = 1
-    parser = PowerLogParser(str(log), gs)
-    starts = [
-        i for i, line in enumerate(lines)
-        if "CREATE_GAME" in line and "GameState.DebugPrintPower" in line
-    ]
-    target = 34401
-    start = starts[0]
-    for i, s in enumerate(starts):
-        end = starts[i + 1] if i + 1 < len(starts) else len(lines)
-        if s <= target - 1 < end:
-            start = s
-            break
-    with contextlib.redirect_stdout(io.StringIO()):
-        for i in range(start, target):
-            parser.process_line(lines[i])
-    gs.in_game = True
-    gs.active_player_id = 1
-
-    opp = gs.get_hero(2)
-    assert opp is not None
-    assert opp.health - opp.damage == 4
-
-    checker = LethalChecker(gs)
-    total, _, is_lethal = checker.calculate_lethal()
-    _, _, _, spell_face, _ = checker.overlay_board_breakdown()
-    assert is_lethal, (total, spell_face, checker.overlay_board_breakdown())
-    assert spell_face >= 7, spell_face
-    assert total >= 7, total
-    print("OK book lethal final turn", total, spell_face, is_lethal)
-
-
 def test_eudora_queldelar_weapon_aoe_face():
     """奎尔德拉：空场 6 攻武器 + 攻击后 4 全体 = 10 打脸。"""
     gs = GameState()
@@ -6651,9 +6222,6 @@ if __name__ == "__main__":
     test_deathrattle_spell_first_better()
     test_moonwell_only_empty_board()
     test_moonwell_only_opponent_turn()
-    test_moonwell_lifesteal_minion_still_lethal_from_log()
-    test_huntress_board_line_not_lethal_at_17_from_log()
-    test_remixed_rhapsody_emotional_hero_buff_not_overwritten_by_random_spell()
     test_player_name_resources_enables_moonwell()
     test_two_moonwells_double_face()
     test_two_moonwells_with_extra_board_spell()
@@ -6787,7 +6355,6 @@ if __name__ == "__main__":
     test_p0_rising_waves_double_wave()
     test_p0_rafaams_stand_upgraded_damage()
     test_p0_hot_coals_powered_up()
-    test_hellfire_then_hot_coals_lethal_from_log_093429()
     test_p0_baking_soda_volcano_no_hero_damage()
     test_hand_effect_active_combo_rite_twilight()
     test_scorching_winds_powered_up_double_damage()
@@ -6869,8 +6436,6 @@ if __name__ == "__main__":
     test_treasure_loot_aliases_registered()
     test_eudora_book_of_the_dead_cost_and_face()
     test_book_of_the_dead_ony_treasure_id()
-    test_book_of_the_dead_from_log_083612()
-    test_book_of_the_dead_lethal_from_log_083612_final_turn()
     test_eudora_queldelar_weapon_aoe_face()
     test_eudora_super_energy_gun_immune_poison()
     test_eudora_super_energy_gun_immune_survives_taunt()

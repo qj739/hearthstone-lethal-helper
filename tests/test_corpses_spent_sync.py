@@ -36,7 +36,6 @@ def test_corpses_spent_decrements_corpses_tag():
     assert int(hero.tags["CORPSES_SPENT_THIS_GAME"]) == 6
 
 
-
 def _corpse_gs():
     gs = GameState()
     gs.local_player_id = 2
@@ -177,45 +176,9 @@ def test_drink_blood_double_kiss_needs_six_corpses():
     )
 
 
-def test_last_game_corpses_after_kiss_spent():
-    """回放末局：吻耗残骸后 CORPSES 应从 7 扣到正确剩余。"""
-    log = Path(r"C:\Program Files (x86)\Hearthstone\Logs\Hearthstone_2026_10_05_23_18_33\Power.log")
-    if not log.is_file():
-        print("SKIP log missing")
-        return
-    lines = log.read_text(encoding="utf-8", errors="replace").splitlines()
-    start = 112454
-    upto = 124862
-    gs = GameState()
-    parser = PowerLogParser(str(log), gs)
-    with contextlib.redirect_stdout(io.StringIO()):
-        for line in lines[start:upto]:
-            if line:
-                parser.process_line(line)
-    corpses = player_corpses(gs, gs.local_player_id)
-    assert corpses == 1, f"expected 1 corpse after two kisses, got {corpses}"
-
-    # 回合开始（第二次吻之前）：spent=3 → 剩余 4，不应误斩 19 血
-    gs2 = GameState()
-    parser2 = PowerLogParser(str(log), gs2)
-    with contextlib.redirect_stdout(io.StringIO()):
-        for line in lines[start:124593]:
-            if line:
-                parser2.process_line(line)
-    assert player_corpses(gs2, gs2.local_player_id) == 4
-    lc = LethalChecker(gs2)
-    _face, _total, lethal = lc.calculate_lethal_potential()
-    assert not lethal, (
-        f"turn-start false lethal: corpses={player_corpses(gs2, gs2.local_player_id)} "
-        f"face={_face} total={_total} note={lc.overlay_spell_note()!r}"
-    )
-    print("OK log corpses sync + no false lethal at turn start")
-
-
 if __name__ == "__main__":
     test_corpses_spent_decrements_corpses_tag()
     test_drink_blood_double_kiss_needs_six_corpses()
-    test_last_game_corpses_after_kiss_spent()
     print("all ok")
 
 

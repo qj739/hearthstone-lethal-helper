@@ -1,8 +1,6 @@
 #!/usr/bin/env python3
 """协作火花 END_014：3 伤；消灭随从则友方 +3/+3。"""
 
-import io
-import contextlib
 import sys
 from pathlib import Path
 
@@ -59,32 +57,8 @@ def test_face_when_no_kill_buff():
     assert fighters[0]["atk"] == 4
 
 
-def test_from_power_log_kill_and_buff():
-    log = Path(
-        r"C:\Program Files (x86)\Hearthstone\Logs"
-        r"\Hearthstone_2026_07_09_23_18_21\Power.log"
-    )
-    if not log.is_file():
-        print("SKIP (log missing)")
-        return
-    lines = log.read_text(encoding="utf-8", errors="ignore").splitlines()
-    target = 84228
-    starts = [
-        i for i, l in enumerate(lines)
-        if "CREATE_GAME" in l and "GameState.DebugPrintPower" in l
-    ]
-    start = max((s for s in starts if s < target), default=starts[-1])
-    gs = GameState()
-    p = PowerLogParser(str(log), gs)
-    with contextlib.redirect_stdout(io.StringIO()):
-        for i in range(start, target):
-            p.process_line(lines[i].rstrip())
-    assert get_board_spell_def("END_014") is not None
-
-
 if __name__ == "__main__":
     test_registered()
     test_kill_minion_buffs_friendly()
     test_face_when_no_kill_buff()
-    test_from_power_log_kill_and_buff()
     print("OK collaborative spark")

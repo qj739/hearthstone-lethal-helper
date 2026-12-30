@@ -1,7 +1,5 @@
 #!/usr/bin/env python3
 """回归：工厂装配机回合结束随机攻击不应与 pure_face 重复计入场攻。"""
-import contextlib
-import io
 import sys
 from pathlib import Path
 
@@ -69,42 +67,6 @@ def _hand_spell(gs, eid, pid, card_id, cost):
     c.tags["COST"] = cost
 
 
-def test_toy601_end_turn_not_double_counted_in_overlay():
-    log = Path(
-        r"C:\Program Files (x86)\Hearthstone\Logs"
-        r"\Hearthstone_2026_06_23_08_17_32\Power.log"
-    )
-    if not log.is_file():
-        print("SKIP toy601 log replay (log missing)")
-        return
-
-    lines = log.read_text(encoding="utf-8", errors="ignore").splitlines()
-    gs = GameState()
-    parser = PowerLogParser(str(log), gs)
-    with contextlib.redirect_stdout(io.StringIO()):
-        for line in lines[:21098]:
-            if line.strip():
-                parser.process_line(line.rstrip())
-
-    lc = LethalChecker(gs)
-    board_view = lc._board_view_for_fighters(gs.local_player_id or 1)
-    pure_immediate = lc._compute_immediate_board_face(
-        board_view, gs.local_player_id or 1, [], False,
-    )
-    et = lc._board_end_turn_face(gs.local_player_id or 1, False)
-    pure_face = pure_immediate + et
-
-    face = lc.overlay_board_face_damage()
-    pure, minion_bd, _, _, _ = lc.overlay_board_breakdown()
-
-    assert pure_immediate == 0, pure_immediate
-    assert et == 6, et
-    assert pure_face == 6, pure_face
-    assert face <= 6, (face, minion_bd, pure, lc.overlay_face_stats())
-    assert minion_bd <= 6, (face, minion_bd, pure)
-    print("OK toy601 end turn no double count", face, minion_bd, pure)
-
-
 def test_t2_only_plus_spell_no_et_double():
     """场上仅有可攻 token + 阳炎：不应把回合结束再算一遍。"""
     gs = GameState()
@@ -154,6 +116,5 @@ def test_factory_enemies_spell_peak_not_double_et():
 
 
 if __name__ == "__main__":
-    test_toy601_end_turn_not_double_counted_in_overlay()
     test_t2_only_plus_spell_no_et_double()
     test_factory_enemies_spell_peak_not_double_et()

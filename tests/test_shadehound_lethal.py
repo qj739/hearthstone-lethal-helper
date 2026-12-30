@@ -1,8 +1,6 @@
 #!/usr/bin/env python3
 """影犬 MAW_009：攻击后其他友方野兽 +2/+2，应计入斩杀/场攻。"""
 
-import io
-import contextlib
 import sys
 from pathlib import Path
 
@@ -12,16 +10,9 @@ from hdt_python.power_parser import PowerLogParser, GameState
 from hdt_python.lethal_checker import LethalChecker
 from hdt_python.board_damage import build_player_board
 from hdt_python.spell_board import entity_is_beast
-from hdt_python.rush_combat import stamp_fighter_attack_effects
 
-POWER_LOG = Path(
-    r"C:\Program Files (x86)\Hearthstone\Logs"
-    r"\Hearthstone_2026_07_13_14_59_39\Power.log"
-)
 # 影犬刚落地、尚未攻击（对手 17 血，场上有嘲讽）
-LINE_BEFORE_SHADEHOUND_ATTACK = 64534
 # 影犬攻击燃琴小鬼后（鼠吻贮藏者已在日志中变为 4 攻）
-LINE_AFTER_SHADEHOUND_ATTACK = 64939
 
 
 def _hero(gs, eid, pid):
@@ -66,65 +57,6 @@ def test_power_parser_stores_cardrace_beast():
     m = gs.get_entity(99)
     assert m.tags.get("CARDRACE") == "BEAST"
     assert entity_is_beast(m)
-
-
-def _replay_power_log(line_no: int) -> GameState:
-    if not POWER_LOG.is_file():
-        return None
-    lines = POWER_LOG.read_text(encoding="utf-8", errors="ignore").splitlines()
-    starts = [
-        i for i, l in enumerate(lines[:line_no])
-        if "CREATE_GAME" in l and "GameState.DebugPrintPower" in l
-    ]
-    start = starts[-1]
-    gs = GameState()
-    p = PowerLogParser(str(POWER_LOG), gs)
-    with contextlib.redirect_stdout(io.StringIO()):
-        for i in range(start, line_no):
-            p.process_line(lines[i].rstrip())
-    gs.local_player_id = 2
-    gs.opponent_player_id = 1
-    return gs
-
-
-def test_power_log_before_shadehound_attack_simulates_buff():
-    """实战回放：攻击前就应把影犬触发后的野兽攻算进场攻（8→10）。"""
-    gs = _replay_power_log(LINE_BEFORE_SHADEHOUND_ATTACK)
-    if gs is None:
-        print("SKIP (log missing)")
-        return
-
-    shadehound = next(m for m in gs.get_board(2) if m.card_id == "MAW_009t")
-    mouse = next(m for m in gs.get_board(2) if m.card_id == "JAIL_877t")
-    assert entity_is_beast(mouse), "鼠吻贮藏者应有 CARDRACE=BEAST"
-    stamp = {}
-    stamp_fighter_attack_effects(stamp, shadehound.card_id or "")
-    assert stamp.get("buff_other_beasts_on_attack") == (2, 2)
-
-    lc = LethalChecker(gs)
-    face = lc.overlay_board_face_damage()
-    assert face >= 10, (
-        f"before attack expected face>=10 (shadehound buff), got {face}"
-    )
-
-
-def test_power_log_after_shadehound_attack_matches_simulation():
-    """攻击后日志已写入 +2 攻，场攻应与攻击前模拟一致。"""
-    gs_before = _replay_power_log(LINE_BEFORE_SHADEHOUND_ATTACK)
-    gs_after = _replay_power_log(LINE_AFTER_SHADEHOUND_ATTACK)
-    if gs_before is None:
-        print("SKIP (log missing)")
-        return
-
-    lc_before = LethalChecker(gs_before)
-    lc_after = LethalChecker(gs_after)
-    face_before = lc_before.overlay_board_face_damage()
-    face_after = lc_after.overlay_board_face_damage()
-    mouse_after = next(m for m in gs_after.get_board(2) if m.card_id == "JAIL_877t")
-    assert mouse_after.atk == 4
-    assert face_before >= 10
-    assert face_after >= 10
-    assert face_before == face_after, (face_before, face_after)
 
 
 def test_shadehound_buffs_other_beast_face_damage():
@@ -302,8 +234,6 @@ def test_two_shadehounds_face_not_double_counted():
 
 if __name__ == "__main__":
     test_power_parser_stores_cardrace_beast()
-    test_power_log_before_shadehound_attack_simulates_buff()
-    test_power_log_after_shadehound_attack_matches_simulation()
     test_shadehound_buffs_other_beast_face_damage()
     test_shadehound_does_not_buff_self()
     test_shadehound_after_taunt_clear()

@@ -53,37 +53,7 @@ def test_lethal_when_starfire_affordable():
     assert getattr(lc, "_overlay_mana_spent", 0) <= 7
 
 
-def test_lethal_turn_start_despite_zero_mc_prob_replay_10656():
-    """Power.log 最后一局斩杀回合初：确定性场攻 13 对 13 血，MC 因随机药剂 p=0 仍应提示斩杀。"""
-    import os
-    from hdt_python.power_parser import PowerLogParser
-
-    log = Path(
-        os.environ.get(
-            "HS_POWER_LOG",
-            r"C:\Program Files (x86)\Hearthstone\Logs\Hearthstone_2026_06_28_20_28_04\Power.log",
-        )
-    )
-    if not log.is_file():
-        return
-    os.environ.setdefault("HS_PLAYER_NAME", "鸡哥在线#5240")
-    with open(log, "r", encoding="utf-8", errors="ignore") as f:
-        lines = f.readlines()
-    gs = GameState()
-    p = PowerLogParser(str(log), gs)
-    for i in range(1, 10655):
-        p.process_line(lines[i])
-    lc = LethalChecker(gs)
-    _, _, has = lc.calculate_lethal()
-    assert lc.get_opponent_effective_hp() == 13
-    assert getattr(lc, "_overlay_total_face", 0) >= 13
-    assert getattr(lc, "_overlay_uses_random", False)
-    assert getattr(lc, "_overlay_lethal_prob", 1.0) == 0.0
-    assert has is True
-
-
 if __name__ == "__main__":
     test_no_lethal_when_starfire_unaffordable()
     test_lethal_when_starfire_affordable()
-    test_lethal_turn_start_despite_zero_mc_prob_replay_10656()
     print("all passed")

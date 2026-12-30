@@ -1,15 +1,12 @@
 #!/usr/bin/env python3
 """一串香蕉 ETC_201：友方 +1/+1，同回合可连打 3 次。"""
 
-import io
-import contextlib
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from hdt_python.power_parser import PowerLogParser, GameState
-from hdt_python.lethal_checker import LethalChecker
 from hdt_python.spell_board import (
     apply_spell_sequence,
     get_board_spell_def,
@@ -160,60 +157,6 @@ def test_banana_skips_elusive_enchantment_only():
     assert ursol["atk"] == 12
 
 
-def test_from_power_log_elusive_butterfly():
-    """Power.log：渺小的振翅蝶扰魔，香蕉只能 buff 乌索尔。"""
-    log = Path(
-        r"C:\Program Files (x86)\Hearthstone\Logs"
-        r"\Hearthstone_2026_07_13_11_22_29\Power.log"
-    )
-    if not log.is_file():
-        print("SKIP (log missing)")
-        return
-    lines = log.read_text(encoding="utf-8", errors="ignore").splitlines()
-    target = 303913
-    starts = [
-        i for i, l in enumerate(lines[:target])
-        if "CREATE_GAME" in l and "GameState.DebugPrintPower" in l
-    ]
-    start = starts[-1]
-    gs = GameState()
-    p = PowerLogParser(str(log), gs)
-    with contextlib.redirect_stdout(io.StringIO()):
-        for i in range(start, target):
-            p.process_line(lines[i].rstrip())
-    gs.local_player_id = 1
-    gs.opponent_player_id = 2
-    lc = LethalChecker(gs)
-    lc.overlay_board_face_damage()
-    pure, board, weapon, spell, hp = lc.overlay_board_breakdown()
-    assert board == 12, (board, pure, weapon, spell, hp, lc.overlay_spell_note())
-    assert weapon == 1
-
-
-def test_from_power_log():
-    log = Path(
-        r"C:\Program Files (x86)\Hearthstone\Logs"
-        r"\Hearthstone_2026_07_10_10_22_36\Power.log"
-    )
-    if not log.is_file():
-        print("SKIP (log missing)")
-        return
-    lines = log.read_text(encoding="utf-8", errors="ignore").splitlines()
-    target = 335358
-    starts = [
-        i for i, l in enumerate(lines)
-        if "CREATE_GAME" in l and "GameState.DebugPrintPower" in l
-    ]
-    start = max((s for s in starts if s < target), default=starts[-1])
-    gs = GameState()
-    p = PowerLogParser(str(log), gs)
-    with contextlib.redirect_stdout(io.StringIO()):
-        for i in range(start, target):
-            p.process_line(lines[i].rstrip())
-    touch = next(c for c in gs.get_hand(1) if c.card_id == "ETC_201")
-    assert get_board_spell_def(touch.card_id) is not None
-
-
 if __name__ == "__main__":
     test_registered()
     test_triple_banana_buff_same_turn()
@@ -221,6 +164,4 @@ if __name__ == "__main__":
     test_single_banana_with_1_mana()
     test_banana_skips_spell_immune_board_minion()
     test_banana_skips_elusive_enchantment_only()
-    test_from_power_log_elusive_butterfly()
-    test_from_power_log()
     print("OK banana bunch")

@@ -102,6 +102,31 @@ def fighters_face_damage(fighters: List[dict], defender_shield: bool = False) ->
     return apply_divine_shield_to_hits(hits, defender_shield)
 
 
+# 格罗玛什·地狱咆哮：受伤时 +6 攻（激怒）。场上读到的 ATK 已含加成（DAMAGE>0 时），
+# 只在模拟里「从未受伤 → 受伤且存活」那一刻补 +6。
+GROMMASH_CARD_IDS = frozenset({"EX1_414", "CORE_EX1_414", "VAN_EX1_414"})
+GROMMASH_ENRAGE_ATK = 6
+
+
+def enrage_pending(unit: dict) -> bool:
+    """本次受伤前调用：是否尚未激怒（受伤后需补攻）。"""
+    if (unit.get("card_id") or "") not in GROMMASH_CARD_IDS:
+        return False
+    if unit.get("silenced") or unit.get("enraged"):
+        return False
+    return int(unit.get("damage", 0) or 0) <= 0
+
+
+def apply_enrage_if_damaged(unit: dict, hp_before: int, pending: bool) -> None:
+    """受伤后调用：存活且掉血 → 激怒 +6 攻。"""
+    if not pending:
+        return
+    hp = int(unit.get("health", 0) or 0)
+    if 0 < hp < int(hp_before or 0):
+        unit["atk"] = int(unit.get("atk", 0) or 0) + GROMMASH_ENRAGE_ATK
+        unit["enraged"] = True
+
+
 def taunt_is_dead(taunt: dict) -> bool:
     return taunt["health"] <= 0
 

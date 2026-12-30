@@ -327,15 +327,18 @@ def _apply_damage(
         return 0
     was_alive = unit.get("health", 0) > 0
     if unit.get("shield"):
+        # 圣盾挡掉整次伤害（旧逻辑只挡 1 点：2 伤打 2/2 圣盾算成剩 1 血，对账发现）
         unit["shield"] = False
-        amount -= 1
-        if amount <= 0:
-            return 0
+        return 0
     from .board_damage import cap_hit_damage
+    from .combat_sim import apply_enrage_if_damaged, enrage_pending
     from .deathrattle import note_enemy_minion_damaged
 
     amount = cap_hit_damage(unit, amount)
+    enrage = enrage_pending(unit)
+    hp_before = int(unit.get("health", 0) or 0)
     unit["health"] -= amount
+    apply_enrage_if_damaged(unit, hp_before, enrage)
     if taunts is not None and any(u is unit for u in taunts):
         note_enemy_minion_damaged(unit, taunts)
     if was_alive and unit.get("health", 0) <= 0 and taunts is not None and fighters is not None:

@@ -104,6 +104,12 @@ DEATHRATTLE_BY_CARD: Dict[str, DeathrattleDef] = {
         DrKind.SUMMON_ENEMY, summon_atk=5, summon_health=9,
         summon_taunt=True, summon_card_id="BT_761t",
     ),
+    # 邦桑迪（墓地尊主塔兰吉召出）：亡语随机召唤一个 4 费随从。按 4/5 无嘲讽的身体模拟：
+    # 它会吃掉随机伤害（宝石投掷者压轴等）。2026-12-29 实战：地狱烈焰+艾泽里特蛇+宝石投掷者
+    # 旧版没算这个召唤，随机 8 点按场上只剩 4 血随从算成 100% 斩杀，实际约 78%
+    "TIME_619t": DeathrattleDef(
+        DrKind.SUMMON_ENEMY, summon_atk=4, summon_health=5, summon_card_id="TIME_619t_summon",
+    ),
     # 亡语护甲
     "SW_068": DeathrattleDef(DrKind.ENEMY_ARMOR, amount=8),
     "CORE_SW_068": DeathrattleDef(DrKind.ENEMY_ARMOR, amount=8),
@@ -125,7 +131,10 @@ DEATHRATTLE_BY_CARD: Dict[str, DeathrattleDef] = {
     "CORE_BAR_310": DeathrattleDef(DrKind.ENEMY_HERO_HEAL, amount=8),
     # 癫狂的医生
     "GIL_118": DeathrattleDef(DrKind.ENEMY_HERO_HEAL, amount=8),
-    # 晶石魔像（BE_861）的亡语是拼装效果（卡面「&」），实战有时回 3 血有时不回：不建模，对账跳过拼装触发
+    # 晶石魔像：亡语为己方英雄恢复 3 点（复生后再死再回 3）。卡面「&」后是拼装部分：
+    # 拼装过的魔像（ASSEMBLED_MINION，身材也变了）亡语被换掉、实战不回血 → 见 ASSEMBLED_REPLACES_DR_IDS。
+    # 2026-12-29 实战：对手 7 血，模拟没算两次回血，提示斩杀 7 打 7，实际对手剩 6
+    "BE_861": DeathrattleDef(DrKind.ENEMY_HERO_HEAL, amount=3),
     # 黑曜石雕像：亡语随机消灭一个敌方随从（即我方随从）
     "ICC_214": DeathrattleDef(DrKind.DESTROY_RANDOM_ATTACKER),
     "CORE_ICC_214": DeathrattleDef(DrKind.DESTROY_RANDOM_ATTACKER),
@@ -135,6 +144,10 @@ DEATHRATTLE_BY_CARD: Dict[str, DeathrattleDef] = {
         summon_atk=3, summon_health=3, summon_count=2,
     ),
 }
+
+
+# 拼装后亡语被替换（效果不固定）：拼装过的这些随从不按卡面亡语模拟
+ASSEMBLED_REPLACES_DR_IDS = frozenset({"BE_861"})
 
 
 def _rng(rng: Optional[random.Random]) -> random.Random:
@@ -236,12 +249,15 @@ def _apply_damage(unit: dict, amount: int) -> int:
     if amount <= 0 or unit.get("health", 0) <= 0:
         return 0
     if unit.get("shield"):
-        unit["shield"] = False
-        amount -= 1
-        if amount <= 0:
-            return 0
+        unit["shield"] = False  # 圣盾挡掉整次伤害
+        return 0
+    from .combat_sim import apply_enrage_if_damaged, enrage_pending
+
     dealt = min(amount, max(unit["health"], 0))
+    enrage = enrage_pending(unit)
+    hp_before = int(unit.get("health", 0) or 0)
     unit["health"] -= amount
+    apply_enrage_if_damaged(unit, hp_before, enrage)
     return dealt
 
 
@@ -338,6 +354,8 @@ def resolve_minion_death(
     rng: Optional[random.Random] = None,
 ) -> DeathrattleResult:
     """伤害致死：先尝试复生，再触发亡语。"""
+    if dead.get("returned_to_hand"):
+        return DeathrattleResult()  # 科隆加恩带走的随从：离场不算死亡
     from .reborn import try_reborn_revive
     from .board_damage import revoke_team_spirit_aura
 
@@ -378,6 +396,8 @@ def on_minion_died(
     cid = dead.get("card_id") or ""
     effect = DEATHRATTLE_BY_CARD.get(cid)
     if not effect:
+        return DeathrattleResult()
+    if dead.get("assembled") and cid in ASSEMBLED_REPLACES_DR_IDS:
         return DeathrattleResult()
 
     r = _rng(rng)

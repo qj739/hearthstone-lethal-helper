@@ -3,6 +3,7 @@
 import os
 import re
 import threading
+import time
 from typing import Optional, Dict, Callable
 from dataclasses import dataclass
 from .log_watcher import LogWatcher
@@ -248,6 +249,12 @@ class GameState:
         # 只对开启缓存的线程生效：解析线程 / 对账线程在主线程算斩杀时也会读场面，
         # 不能让它们拿到计算开始时的旧快照
         self._board_memo_thread: Optional[int] = None
+        # 并发保护：解析线程每处理一行 GameState 日志 state_version +1；斩杀计算在主线程，
+        # 算完发现版本变了（计算途中局面被改）就作废结果重算。gs_block_depth：GameState
+        # 流里尚未结束的 BLOCK 层数，>0 表示一个动作还在结算（只写了一半），先不算。
+        self.state_version: int = 0
+        self.gs_block_depth: int = 0
+        self.last_gs_line_ts: float = 0.0
         self.entities: Dict[int, Entity] = {}
         self.game_entity_id: Optional[int] = None
         self.player_ids: Dict[int, int] = {}  # entity_id -> player_id
@@ -284,12 +291,22 @@ class GameState:
         # CREATE_GAME 前 DebugPrintGame 写入的玩家名（新局 begin 时应用，避免被 reset 清掉）
         self._pre_create_player_names: Dict[int, str] = {}
 
+    def power_settled(self, quiet_sec: float = 1.0) -> bool:
+        """GameState 日志不在某个动作结算到一半（无未结束的 BLOCK）。
+
+        日志异常缺 BLOCK_END 时，超过 quiet_sec 没有新 GameState 行也算稳定，避免永远不算。
+        """
+        if self.gs_block_depth <= 0:
+            return True
+        return (time.monotonic() - self.last_gs_line_ts) >= quiet_sec
+
     def reset(self, *, preserve_player: bool = False):
         """重置游戏状态（新游戏开始时调用）"""
         saved_local = self.local_player_id
         saved_opp = self.opponent_player_id
         saved_names = dict(self.player_names)
         saved_first = self.first_player_id
+        self.gs_block_depth = 0
 
         self.entities.clear()
         self.game_entity_id = None
@@ -733,6 +750,15 @@ class PowerLogParser(LogWatcher):
                 line = line[idx + 3:]  # 提取实际内容
             else:
                 return  # 没有实际内容，跳过
+            if not self._from_power_tasklist:
+                gs = self.game_state
+                gs.state_version += 1
+                gs.last_gs_line_ts = time.monotonic()
+                body = line.lstrip()
+                if body.startswith("BLOCK_START"):
+                    gs.gs_block_depth += 1
+                elif body.startswith("BLOCK_END"):
+                    gs.gs_block_depth = max(0, gs.gs_block_depth - 1)
         elif line.startswith("D ") and "DebugPrintGame()" in line:
             idx = line.find(" - ")
             if idx != -1:

@@ -216,6 +216,8 @@ MAX_HAND_SPELLS_FOR_SEARCH = 7
 
 
 NEPTULON_IDS = frozenset({"TID_712", "CORE_TID_712"})
+# 科隆加恩：攻击随从时把被攻击的随从放入你的手牌（目标直接离场，无反击、无亡语）
+KOLOGARN_CARD_IDS = frozenset({"TTN_330"})
 NEPTULON_HAND_IDS = frozenset({"TID_712t", "TID_712t2"})
 
 
@@ -462,12 +464,17 @@ class LethalChecker:
             )
         return opp_total + self._cap_opponent_heal(lifesteal_heal) + deathrattle_armor
 
-    def _overlay_line_threshold_hp(self, *, subtract_overlay_lifesteal: bool = False) -> int:
+    def _overlay_line_threshold_hp(
+        self, *, subtract_overlay_lifesteal: bool = False, frozen: bool = False,
+    ) -> int:
         """
         Overlay 最优线专用斩杀血线：只用该线结算的亡语/吸血。
         避免 quick 清嘲 sticky 把「击杀预言师 +6」叠到「红牌休眠」线上导致假漏斩。
         """
-        _, _, opp_total = self.get_opponent_health()
+        # frozen：用场攻开算时记下的对手血+甲（变红判断专用，见 overlay_board_face_damage）
+        opp_total = getattr(self, "_overlay_frozen_opp_total", None) if frozen else None
+        if opp_total is None:
+            _, _, opp_total = self.get_opponent_health()
         ls = self._cap_opponent_heal(int(getattr(self, "_overlay_lifesteal_heal", 0) or 0))
         dr = int(getattr(self, "_overlay_deathrattle_armor", 0) or 0)
         threshold = opp_total + ls + dr
@@ -984,6 +991,14 @@ class LethalChecker:
         if self._restore_overlay_prompt_snapshot_if_needed():
             return getattr(self, "_overlay_total_face", 0)
 
+        # 斩杀血线与场攻用同一时刻的局面：开算时记下对手血+甲，变红判断用它，
+        # 不在算完后再去读实时血量（解析线程可能已结算了下一张牌，同一张地狱烈焰会被
+        # 「模拟里算一次 + 实时血量里扣一次」，2026-12-29 实战 8 打 7 误报）
+        try:
+            self._overlay_frozen_opp_total = int(self.get_opponent_health()[2])
+        except Exception:
+            self._overlay_frozen_opp_total = None
+
         own_budget = self._lethal_budget_depth == 0
         t0 = time.perf_counter() if own_budget else None
         if own_budget:
@@ -1150,6 +1165,7 @@ class LethalChecker:
         return f"{ms:.1f}ms"
 
     _OVERLAY_PROMPT_SNAPSHOT_KEYS = (
+        "_overlay_frozen_opp_total",
         "_overlay_best_seq",
         "_overlay_best_hp_name",
         "_overlay_best_order",
@@ -1233,6 +1249,7 @@ class LethalChecker:
     def clear_overlay_cache(self) -> None:
         """对局结束/空闲时清空斩杀步骤与场攻缓存，避免浮层残留上一场数据。"""
         self._overlay_prompt_snapshot = None
+        self._overlay_frozen_opp_total = None
         self._overlay_best_seq = []
         self._overlay_best_hp_name = None
         self._overlay_best_order = "spell_first"
@@ -3786,7 +3803,7 @@ class LethalChecker:
             return False
         face = int(getattr(self, "_overlay_total_face", 0) or 0)
         mc_max, lethal_prob, uses_random, _top = self.overlay_face_stats()
-        threshold = self._overlay_line_threshold_hp(subtract_overlay_lifesteal=True)
+        threshold = self._overlay_line_threshold_hp(subtract_overlay_lifesteal=True, frozen=True)
         if threshold <= 0:
             return False
         if uses_random:
@@ -6099,6 +6116,7 @@ class LethalChecker:
             "legendary": entity.tags.get("RARITY") in ("LEGENDARY", 5),
             "frozen": entity.tags.get("FROZEN", 0) == 1,
             "dormant": is_dormant(entity, gs),
+            "assembled": int(entity.tags.get("ASSEMBLED_MINION", 0) or 0) == 1,
         }
         state["dragon"] = entity_is_dragon(entity)
         if gs is not None:
@@ -6195,7 +6213,13 @@ class LethalChecker:
 
         from .board_damage import cap_hit_damage
 
+        from .combat_sim import apply_enrage_if_damaged, enrage_pending
+
         strike_atk = cap_hit_damage(taunt, crusader_strike_attack(fighter))
+        taunt_enrage = enrage_pending(taunt)
+        taunt_hp_before = int(taunt.get("health", 0) or 0)
+        fighter_enrage = enrage_pending(fighter)
+        fighter_hp_before = int(fighter.get("health", 0) or 0)
         if taunt.get("shield"):
             taunt["shield"] = False
             damage_dealt = 0
@@ -6222,6 +6246,8 @@ class LethalChecker:
                     fighter["health"] = 0  # 剧毒只对随从生效
                 else:
                     fighter["health"] -= counter
+        apply_enrage_if_damaged(taunt, taunt_hp_before, taunt_enrage)
+        apply_enrage_if_damaged(fighter, fighter_hp_before, fighter_enrage)
 
         fighter["attacks_left"] -= 1
         if fighter.get("kind") == "weapon":
@@ -6278,6 +6304,9 @@ class LethalChecker:
         from .deathrattle import resolve_minion_death, remove_dead_taunts
         from .rush_combat import after_hero_attack, after_minion_attack
 
+        if self._kologarn_take_attacked_minion(fighter, target, enemy_board):
+            return 0
+
         was_alive = target.get("health", 0) > 0
         hp_before = int(target.get("health", 0) or 0)
         heal = self._apply_single_attack_core(fighter, target)
@@ -6328,6 +6357,28 @@ class LethalChecker:
                 resolve_minion_death(fighter, enemy_board, fighters)
 
         return heal
+
+    @staticmethod
+    def _kologarn_take_attacked_minion(
+        fighter: dict, target: dict, enemy_board: Optional[List[dict]],
+    ) -> bool:
+        """科隆加恩：攻击随从时先把被攻击的随从放入我方手牌（无战斗伤害、不触发亡语）。"""
+        if fighter.get("kind") != "minion" or fighter.get("silenced"):
+            return False
+        if (fighter.get("card_id") or "") not in KOLOGARN_CARD_IDS:
+            return False
+        if fighter.get("attacks_left", 0) <= 0 or fighter.get("health", 0) <= 0:
+            return False
+        if target.get("kind") == "hero" or int(target.get("health", 0) or 0) <= 0:
+            return False
+        fighter["attacks_left"] -= 1
+        target["health"] = 0
+        target["returned_to_hand"] = True
+        if enemy_board is not None:
+            from .deathrattle import remove_dead_taunts
+
+            remove_dead_taunts(enemy_board)
+        return True
 
     @staticmethod
     def _taunt_is_dead(taunt: dict) -> bool:

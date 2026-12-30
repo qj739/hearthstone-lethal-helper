@@ -493,6 +493,17 @@ class HearthstoneTracker:
                 self.game_state, self.power_parser, self.lethal_checker,
             )
         self._was_local_turn = is_local_turn
+
+        # 并发保护（2026-12-29 实战：算到一半打出地狱烈焰，模拟用打出前的手牌/随从、
+        # 血线却读到打出后的 7 血 → 同一张地狱烈焰算两次，误报 8 打 7 斩杀）：
+        # 1) 动作还在结算（GameState BLOCK 未结束）时先不算；
+        # 2) 算完发现解析线程改过局面（版本号变了）→ 作废这次结果，下一轮按新局面重算。
+        gs = self.game_state
+        if not gs.power_settled():
+            self._overlay_dirty = True
+            return
+        state_version = gs.state_version
+
         is_opp_turn = (
             self.lethal_checker.is_opponent_turn()
             if not is_local_turn
@@ -518,6 +529,11 @@ class HearthstoneTracker:
         # 玩家 ID 错位时会把敌方场面当成己方：敌方回合且敌场攻已够斩杀时，不提示「我能斩」
         if opp_lethal_now:
             has_lethal = False
+
+        if gs.state_version != state_version:
+            # 计算途中局面变了：结果是「旧局面 + 新血量」拼出来的，不显示、不提示、不记审计
+            self._overlay_dirty = True
+            return
 
         prompt_lethal = self.lethal_checker.overlay_lethal_prompt_ok(
             has_lethal, opp_lethal_now=opp_lethal_now,
@@ -1077,9 +1093,10 @@ class HearthstoneTracker:
             # 主循环：仅 Power.log 有更新时重算（见 _on_power_log_line / 事件标脏）
             while True:
                 if self._force_immediate_overlay or self._overlay_dirty:
-                    self._refresh_overlay()
+                    # 先清标记再算：计算期间解析线程标的脏不会被算完后一并清掉（旧顺序会丢更新）
                     self._overlay_dirty = False
                     self._force_immediate_overlay = False
+                    self._refresh_overlay()
                 if self._console_dirty:
                     self._refresh_console()
                     self._console_dirty = False

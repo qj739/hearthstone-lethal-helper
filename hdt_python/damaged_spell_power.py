@@ -171,12 +171,14 @@ def damage_friendly_fighter(fighter: dict, amount: int) -> int:
     if fighter.get("max_health") is None:
         fighter["max_health"] = hp
     if fighter.get("shield"):
-        fighter["shield"] = False
-        amount -= 1
-        if amount <= 0:
-            return 0
+        fighter["shield"] = False  # 圣盾挡掉整次伤害
+        return 0
+    from .combat_sim import apply_enrage_if_damaged, enrage_pending
+
     dealt = min(amount, hp)
+    enrage = enrage_pending(fighter)
     fighter["health"] = hp - dealt
+    apply_enrage_if_damaged(fighter, hp, enrage)
     fighter["damage"] = int(fighter.get("damage", 0) or 0) + dealt
     bonus = damaged_spell_power_bonus(fighter.get("card_id", "") or "")
     if bonus and fighter["damage"] > 0 and fighter["health"] > 0:

@@ -668,6 +668,31 @@ def _loc_land_end(t, f, *, mult=1, enemy_shield=False, rng=None, **_kw):
 
 
 # ---------------------------------------------------------------- 注册
+def _apply_raptor_rage(t, f, *, mult=1, **_kw) -> SpellApplyResult:
+    """猛禽狂怒：召唤两只攻击时免疫的 3/3 小鸟攻击选中的敌人。
+
+    按打脸 6 点模拟：效果强制攻击无视嘲讽，小鸟攻击时免疫不受反击；是随从攻击，不吃法强。
+    小鸟攻击后本回合不能再攻击，不计入场攻。
+    """
+    return SpellApplyResult(direct_face_damage=6 * max(int(mult), 1))
+
+
+def _apply_stalactite_drop(t, f, *, mult=1, enemy_shield=False, spell_power=0, **kw) -> SpellApplyResult:
+    """钟乳落石（发掘宝藏）：对一个随从和敌方英雄造成 3 点伤害。
+
+    随从部分按单体解场择优（优先挡路的嘲讽），英雄部分直伤打脸（吃法强）。
+    """
+    res = _spec("minion_direct", 3)(
+        t, f, mult=mult, enemy_shield=enemy_shield, spell_power=spell_power, **kw,
+    ) or SpellApplyResult()
+    face = _sd(3, mult=mult, spell_power=spell_power)
+    if enemy_shield and not res.broke_enemy_hero_shield:
+        res.broke_enemy_hero_shield = True
+    else:
+        res.direct_face_damage += face
+    return res
+
+
 _SPELLS = [
     # (ids, 费用, 名称, apply, 随机, cost_fn)
     (("WW_380",), 2, "起爆炸药", _spec("destroy_damaged_enemy"), False, None),
@@ -728,6 +753,12 @@ _SPELLS = [
     (("WW_368",), 3, "耕地轮作", _apply_crop_rotation, False, None),
     (("WORK_017t",), 2, "吉尔尼斯宣传单", _apply_gilneas_flyer, False, None),
     (("WW_001t8",), 2, "辐光雕文", _apply_radiant_glyph, False, None),
+    # 2026-12-28 猎人对局：手动上报诊断里列为未建模
+    (("VAC_410",), 6, "猛禽狂怒", _apply_raptor_rage, False, None),
+    # 发掘宝藏（2026-12-29 实战：塌陷 + 艾泽里特蛇 + 宝石投掷者斩杀 19 血，塌陷未建模 → 漏斩；
+    # 钟乳落石 3 打脸未建模 → 漏斩）
+    (("WW_001t12",), 3, "塌陷", _spec("all_enemies", 3), False, None),
+    (("WW_001t5",), 2, "钟乳落石", _apply_stalactite_drop, False, None),
 ]
 
 def _apply_gem_thrower(t, f, *, mult=1, card=None, finale_active=False, gs=None, player_id=None,
@@ -747,6 +778,26 @@ def _apply_gem_thrower(t, f, *, mult=1, card=None, finale_active=False, gs=None,
     return _apply_random_split_damage(
         t, f, n * max(int(mult), 1), enemy_shield=enemy_shield, rng=rng, include_enemy_hero=True,
     )
+
+
+def _bc_canary_bounce(t, f, **_kw):
+    """金丝雀：将一个敌方随从移回其拥有者的手牌。斩杀侧弹走最难打的嘲讽；没有嘲讽则不动。"""
+    from .combat_sim import unit_is_dormant
+
+    taunts = [
+        u for u in t
+        if u.get("kind") != "sim_meta" and int(u.get("health", 0) or 0) > 0
+        and u.get("taunt") and not unit_is_dormant(u)
+    ]
+    if not taunts:
+        return SpellApplyResult()
+    target = max(taunts, key=lambda u: (
+        int(u.get("health", 0) or 0) + (100 if u.get("shield") else 0), int(u.get("atk", 0) or 0),
+    ))
+    target["health"] = 0
+    target["returned_to_hand"] = True
+    _remove_dead_taunts(t)
+    return SpellApplyResult()
 
 
 def _bc_azerite_snake(t, f, *, gs=None, player_id=None, **_kw):
@@ -787,12 +838,16 @@ _BATTLECRIES = [
     ("DEEP_029", 3, "穴居人宝石投掷者", _apply_gem_thrower, True),
     # 用户反馈（2026-12-29）：发掘宝藏艾泽里特蛇偷 10 血没算
     ("WW_001t25", 4, "艾泽里特蛇", _bc(_bc_azerite_snake), False),
+    # 发掘宝藏金丝雀：战吼把一个敌方随从移回手牌（可弹走挡路的嘲讽，不触发亡语）
+    ("WW_001t7", 2, "金丝雀", _bc(_bc_canary_bounce), False),
 ]
 
 # 突袭身材（本回合可攻击随从解嘲）；长臂执法者 / 神秘动物饲养员另有条件加攻实现（见上）
 _RUSH_IDS = [
     "WW_002", "TTN_733", "VAC_412", "TTN_832", "WW_420", "TTN_087",
     "WW_382", "WW_406", "WORK_025", "TTN_727", "TTN_459", "YOG_500", "DEEP_012", "VAC_923",
+    # 发掘宝藏：主矿区幼龙（突袭圣盾吸血）、脱逃的穴居人（突袭）
+    "WW_001t17", "WW_001t4",
 ]
 
 # 武器：装备后英雄攻击（特效多为抽牌/洗牌等，不影响斩杀）

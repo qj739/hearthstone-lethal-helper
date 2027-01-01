@@ -2305,6 +2305,7 @@ class LethalChecker:
             return True
 
         if order == "spell_first":
+            self._rush_clear_before_random(enemy, fs, seq, rng=rng)
             sacrificed = self._sacrifice_charger_for_boneblade(enemy, fs, seq)
             spell_res, hp_end, mana_end = apply_spell_sequence_with_meta(
                 enemy, fs, seq, spell_mult=spell_mult,
@@ -2767,6 +2768,7 @@ class LethalChecker:
             if use_det_rand_mc:
                 enemy = _clone_combat_states(base_enemy_minions)
                 fs = _clone_combat_states(fighters)
+                self._rush_clear_before_random(enemy, fs, seq)
                 sacrificed = self._sacrifice_charger_for_boneblade(enemy, fs, seq)
                 spell_parts: List[SpellApplyResult] = []
                 mana_end = available_mana
@@ -2781,6 +2783,8 @@ class LethalChecker:
                         assume_friendly_minion_died=sacrificed,
                     )
                     spell_parts.append(det_res)
+                    # 确定性步骤召出的突袭随从（意志熔炉巨人等）也可先清场
+                    self._rush_clear_before_random(enemy, fs, rand_seq)
                 rand_res, hero_end, mana_end = apply_spell_sequence_with_meta(
                     enemy, fs, rand_seq, spell_mult=spell_mult,
                     enemy_shield=defender_shield, rng=_mc_rng(i),
@@ -5096,6 +5100,50 @@ class LethalChecker:
 
     _optimal_partial_state_before_hostile = _optimal_partial_state_before_battlecry
 
+    def _rush_clear_before_random(
+        self, enemy: List[dict], fs: List[dict], seq: List,
+        *, rng: Optional[random.Random] = None,
+    ) -> None:
+        """随机伤害前：本回合不能打脸的突袭随从先撞死对方（非嘲讽）随从，少一个分走随机伤害的目标。
+
+        实战 2027-01-01：意志熔炉召出 3/5 突袭巨人，对手 10 血 + 2 血治疗图腾；
+        巨人先撞死图腾，宝石投掷者压轴 10 点随机伤害全部打脸。
+        有嘲讽时不动（突袭攻击留给法术后解嘲）。只做能撞死的攻击。
+        """
+        if not seq or not sequence_uses_random(seq):
+            return
+        from .combat_sim import unit_is_dormant
+        from .deathrattle import remove_dead_taunts
+
+        def _living():
+            return [
+                m for m in enemy
+                if m.get("kind") != "sim_meta" and int(m.get("health", 0) or 0) > 0
+                and not unit_is_dormant(m) and not m.get("immune")
+            ]
+
+        if self._living_taunt_states(enemy):
+            return
+        for f in fs:
+            if f.get("kind") != "minion" or f.get("can_face"):
+                continue
+            while int(f.get("attacks_left", 0) or 0) > 0 and int(f.get("health", 0) or 0) > 0:
+                atk = int(f.get("atk", 0) or 0)
+                if atk <= 0:
+                    break
+                killable = [
+                    m for m in _living()
+                    if not m.get("shield") and not m.get("stealth")
+                    and (int(m.get("health", 0) or 0) <= atk or f.get("poisonous"))
+                ]
+                if not killable:
+                    break
+                target = max(killable, key=lambda m: (
+                    int(m.get("health", 0) or 0), int(m.get("atk", 0) or 0),
+                ))
+                self._apply_single_attack(f, target, enemy_board=enemy, fighters=fs, rng=rng)
+                remove_dead_taunts(enemy)
+
     def _exhaust_rush_on_taunts(
         self, fighters: List[dict], taunts: List[dict],
     ) -> Tuple[List[dict], List[dict], int]:
@@ -6040,7 +6088,12 @@ class LethalChecker:
                     ),
                 }
                 from .weapon_p0 import stamp_equipped_weapon_effects
+                from .odyn_p0 import odyn_weapon_attack_bonus
                 stamp_equipped_weapon_effects(w_fighter, weapon.card_id or "")
+                # 奥丁 + 匠人之锤：攻击时先获得 4 甲 → 这一刀 +4
+                w_fighter["atk"] += odyn_weapon_attack_bonus(
+                    self.game_state, player_id, weapon.card_id or "",
+                )
                 if spirit_bonus > 0:
                     stamp_team_spirit_bonus(w_fighter, spirit_bonus)
                 fighters.append(w_fighter)

@@ -23,6 +23,10 @@ _ROGUE_DAGGER_2 = re.compile(r"^HERO_03\w*(?:hp2|bp2)$")
 _ROGUE_DAGGER_1 = re.compile(r"^HERO_03\w*(?:hp|bp)$")
 _DK_GHOUL_CHARGE_1 = re.compile(r"^HERO_11\w*(?:hp|bp)$")
 _DK_GHOUL_CHARGE_2 = re.compile(r"^HERO_11\w*(?:hp2|bp2)$")
+_WARRIOR_ARMOR_2 = re.compile(r"^HERO_01\w*(?:hp|bp)$")
+_WARRIOR_ARMOR_4 = re.compile(r"^HERO_01\w*(?:hp2|bp2)$")
+# 只在满足条件时才可用的技能（战士加护甲：只有奥丁生效时才影响斩杀）
+HERO_POWER_USABLE_IF: Dict[str, "object"] = {}
 _MAGE_EXTRA = frozenset({"VAN_HERO_08bp"})
 _DRUID_EXTRA = frozenset({"VAN_HERO_06bp"})
 _HUNTER_EXTRA = frozenset({"VAN_HERO_05bp"})
@@ -103,7 +107,19 @@ def _hero_power_synthetic_key(card_id: str) -> Optional[str]:
     if ghoul is not None:
         atk, hp = ghoul
         return f"__dk_ghoul_{atk}_{hp}"
+    if _WARRIOR_ARMOR_4.match(card_id):
+        return "__warrior_armor_4"
+    if _WARRIOR_ARMOR_2.match(card_id):
+        return "__warrior_armor_2"
     return None
+
+
+def hero_power_def_usable(defn: BoardSpellDef, gs: "GameState", player_id: int) -> bool:
+    for cid in defn.card_ids or ():
+        pred = HERO_POWER_USABLE_IF.get(cid)
+        if pred is not None and not pred(gs, player_id):
+            return False
+    return True
 
 
 def get_hero_power_def(card_id: str) -> Optional[BoardSpellDef]:
@@ -210,7 +226,7 @@ def list_usable_hero_powers(
         if not hero_power_is_ready(e, next_turn=next_turn):
             continue
         defn = get_hero_power_def(e.card_id or "")
-        if defn is None:
+        if defn is None or not hero_power_def_usable(defn, gs, player_id):
             continue
         corpse_need = hero_power_corpse_cost(e)
         mana_need = hero_power_cost(
@@ -430,3 +446,4 @@ def apply_hero_power_to_fighters(
 
 
 from . import hero_power_p0  # noqa: E402, F401
+from . import odyn_p0  # noqa: E402, F401

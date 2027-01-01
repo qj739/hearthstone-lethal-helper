@@ -169,7 +169,7 @@ def location_has_valid_target(
     if "REV_290" in defn.card_ids or "CORE_REV_290" in defn.card_ids:
         return pick_cathedral_buff_target(gs, player_id) is not None
     ids = set(defn.card_ids)
-    if ids & {"TIME_044", "TIME_044t1", "TIME_044t2", "JAM_009", "WW_001t11"}:
+    if ids & {"TIME_044", "TIME_044t1", "TIME_044t2", "JAM_009", "WW_001t11", "TTN_465"}:
         return _has_friendly_minion(gs, player_id)
     return True
 
@@ -344,7 +344,48 @@ def _apply_glitter_dancefloor(
     return SpellApplyResult()
 
 
+def _apply_forge_of_wills(
+    taunts,
+    fighters,
+    *,
+    mult=1,
+    enemy_shield=False,
+    **_kw,
+) -> SpellApplyResult:
+    """意志熔炉 TTN_465：选择一个友方随从，召唤一个具有其属性值和突袭的巨人（实战 2027-01-01）。
+
+    复制的是当前攻击力/生命值。选攻击力最高的友方随从（同攻取血多）；场满不召唤。
+    """
+    from .rush_p0 import _summon_rush_fighter
+    from .spell_board import friendly_board_has_room
+
+    _ = taunts, enemy_shield, mult
+    if not friendly_board_has_room(fighters):
+        return SpellApplyResult()
+    best = None
+    for f in fighters:
+        if f.get("kind") != "minion" or int(f.get("health", 0) or 0) <= 0:
+            continue
+        if f.get("dormant"):
+            continue
+        key = (int(f.get("atk", 0) or 0), int(f.get("health", 0) or 0))
+        if best is None or key > best[0]:
+            best = (key, f)
+    if best is None or best[0][0] <= 0:
+        return SpellApplyResult()
+    atk, hp = best[0]
+    _summon_rush_fighter(fighters, atk, hp, "TTN_465t")
+    return SpellApplyResult()
+
+
 def _register_p0_locations() -> None:
+    _register_location(BoardSpellDef(
+        card_ids=("TTN_465",),
+        base_cost=0,
+        name="意志熔炉",
+        apply=_apply_forge_of_wills,
+        uses_random=False,
+    ))
     _register_location(BoardSpellDef(
         card_ids=("REV_290", "CORE_REV_290"),
         base_cost=0,

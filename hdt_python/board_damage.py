@@ -1478,6 +1478,11 @@ class PlayerBoardView:
                         hero_entity, weapon_entity, team_spirit_count=spirit_n,
                     )
                     if w_atk != INFINITE_ATK:
+                        from .odyn_p0 import odyn_weapon_attack_bonus
+                        # 奥丁 + 匠人之锤：攻击时先获得 4 甲 → 这一刀 +4
+                        w_atk += odyn_weapon_attack_bonus(
+                            self.game_state, self.player_id, weapon_entity.card_id or "",
+                        )
                         silenced = is_silenced(hero_entity)
                         per_turn = attacks_per_turn(hero_entity, silenced)
                         used = (

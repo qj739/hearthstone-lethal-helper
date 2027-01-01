@@ -3991,6 +3991,10 @@ def spell_effective_cost(card: "Entity", gs: "GameState", player_id: int) -> int
     return base_cost
 
 
+# 只在满足条件时才列入斩杀搜索的法术（如纯护甲法术：只有奥丁生效时才影响斩杀）
+SPELL_PLAYABLE_IF: Dict[str, Callable[["GameState", int], bool]] = {}
+
+
 def hand_board_spells(
     gs: "GameState", player_id: int, available_mana: int
 ) -> List[Tuple["Entity", BoardSpellDef, int]]:
@@ -4020,6 +4024,9 @@ def hand_board_spells(
                 continue
         defn = resolve_board_spell_def(card, gs, player_id)
         if not defn:
+            continue
+        pred = next((SPELL_PLAYABLE_IF[c] for c in defn.card_ids if c in SPELL_PLAYABLE_IF), None)
+        if pred is not None and not pred(gs, player_id):
             continue
         cost = spell_effective_cost(card, gs, player_id)
         if cost <= available_mana:

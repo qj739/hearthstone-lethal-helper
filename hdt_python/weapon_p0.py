@@ -134,9 +134,12 @@ def _equip(
     had_swing_tracker = any(f.get("kind") in ("weapon", "hero") for f in fighters)
     remaining = strip_weapon_fighters(fighters)
     kept: List[dict] = []
+    # 空手挥击的攻击力（恶魔之爪、奥丁护甲转攻等本回合英雄攻击力）装备武器后仍在，叠到武器这一刀上
+    hero_bonus_atk = 0
     for f in fighters:
         if f.get("kind") == "hero" and int(f.get("attacks_left", 0) or 0) > 0:
             remaining = max(remaining, int(f.get("attacks_left", 0) or 0))
+            hero_bonus_atk = max(hero_bonus_atk, int(f.get("atk", 0) or 0))
             continue
         kept.append(f)
     fighters[:] = kept
@@ -165,6 +168,8 @@ def _equip(
         attacks_left=swings,
     )
     w = fighters[-1]
+    if hero_bonus_atk > 0:
+        w["atk"] = int(w.get("atk", 0) or 0) + hero_bonus_atk
     if lifesteal:
         w["lifesteal"] = True
     if face_after_minion_attack:
@@ -487,6 +492,13 @@ def _apply_pluck(t, f, *, mult, **_kw):
 
 def _apply_smith_hammer(t, f, *, mult, **_kw):
     _equip(f, 3, 4, "TTN_467", mult=mult, **_kw)
+    from .odyn_p0 import odyn_weapon_attack_bonus
+
+    bonus = odyn_weapon_attack_bonus(_kw.get("gs"), _kw.get("player_id"), "TTN_467")
+    if bonus:
+        for fighter in f:
+            if fighter.get("kind") == "weapon" and fighter.get("card_id") == "TTN_467":
+                fighter["atk"] = int(fighter.get("atk", 0) or 0) + bonus
     return SpellApplyResult()
 
 

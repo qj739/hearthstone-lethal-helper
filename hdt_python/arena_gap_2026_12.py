@@ -429,6 +429,28 @@ def _apply_wound_prey(t, f, *, mult=1, **kw):
     return res
 
 
+def _apply_forbidden_fruit(t, f, *, gs=None, player_id=None, **_kw):
+    """禁忌之果 YOG_529（抉择取「品尝罪孽」）：消耗所有法力，本回合英雄获得等量攻击力。
+
+    放在线尾最优：吃掉的是打完其他牌后剩下的法力；之后法力归零（CONSUME_ALL_MANA_IDS）。
+    英雄被冻结 / 本回合已攻击则无收益。
+    """
+    from .spell_board import remaining_steps_after_current
+
+    rest = remaining_steps_after_current()
+    mana = rest[1] if rest is not None else None
+    if not mana or mana <= 0:
+        return SpellApplyResult()
+    if gs is not None and player_id is not None:
+        hero = gs.get_hero(player_id)
+        if hero is not None:
+            tags = hero.tags
+            if tags.get("FROZEN") or int(tags.get("NUM_ATTACKS_THIS_TURN", 0) or 0) > 0:
+                return SpellApplyResult()
+    _add_temp_hero_attack(f, int(mana))
+    return SpellApplyResult()
+
+
 def _apply_hero_attack(n: int) -> Callable:
     def _fn(t, f, *, mult=1, **_kw):
         _add_temp_hero_attack(f, n * max(int(mult), 1))
@@ -740,6 +762,7 @@ _SPELLS = [
     (("CORE_CS2_009", "CS2_009"), 2, "野性印记", _apply_buff_spell(2, 3), False, None),
     (("TTN_954",), 8, "栽培", _apply_buff_all_friendly(2, 2), False, None),
     (("TTN_841",), 5, "势如破竹", _apply_hero_attack(4), False, None),
+    (("YOG_529",), 0, "禁忌之果", _apply_forbidden_fruit, False, None),
     (("WORK_005",), 4, "快刀快递", _apply_weapon_buff(2), False, None),
     (("EX1_409",), 1, "升级！", _apply_upgrade, False, None),
     (("TTN_470",), 7, "火焰试炼", _apply_trial_of_fire, False, None),

@@ -592,6 +592,10 @@ _REMAINING_STEPS: contextvars.ContextVar = contextvars.ContextVar(
 )
 
 
+# 「消耗你所有的法力值」：打出后剩余法力归零（禁忌之果）
+CONSUME_ALL_MANA_IDS = frozenset({"YOG_529"})
+
+
 def remaining_steps_after_current():
     """返回 (后续步骤列表, 剩余法力) 或 None。"""
     return _REMAINING_STEPS.get()
@@ -821,6 +825,26 @@ def _resolve_opponent_hero_hp(
     if hp <= 0 and hero.health == 0:
         hp = 30
     return max(hp, 0)
+
+
+def _hero_health_for_lowest(
+    gs: Optional["GameState"],
+    player_id: Optional[int],
+    effective_hp: Optional[int],
+) -> Optional[int]:
+    """
+    「生命值最低的敌人」只比较生命值，不含护甲（4 血 2 甲 vs 6 血随从 → 打英雄）。
+    effective_hp 为线内已扣伤后的血+甲；伤害先扣甲，故剩余生命 = min(开局生命, 有效生命)。
+    """
+    if effective_hp is None:
+        return None
+    if gs is None or player_id is None:
+        return effective_hp
+    opp = gs.opponent_player_id if player_id == gs.local_player_id else gs.local_player_id
+    hero = gs.get_hero(opp) if opp is not None else None
+    if hero is None or (hero.current_health <= 0 and hero.health == 0):
+        return effective_hp
+    return max(0, min(int(hero.current_health), int(effective_hp)))
 
 
 def _sim_enemy_board_for_apply(
@@ -1141,7 +1165,8 @@ def _apply_lowest_enemy_hits(
     res = SpellApplyResult()
     for _ in range(hits):
         units = _living_enemy_units(
-            taunts, shield, spell_targetable_only=True, hero_hp=hero_hp,
+            taunts, shield, spell_targetable_only=True,
+            hero_hp=_hero_health_for_lowest(gs, player_id, hero_hp),
         )
         target = _pick_lowest_unit(units, rng=roll)
         if target is None:
@@ -1739,6 +1764,8 @@ def _apply_buff_to_spell_target(
 ) -> None:
     """对单个可指定友方随从施加攻/血增益（可选赋予突袭/嘲讽）。"""
     src, key, unit = picked
+    if isinstance(unit, dict) and unit.get("untouchable"):
+        return
     if src == "fighter":
         i = int(key)
         fighters[i] = dict(fighters[i])
@@ -3541,6 +3568,8 @@ def _spell_sequence_mana_walk(
             if not from_pending:
                 skipped_original = True
             continue
+        if cid in CONSUME_ALL_MANA_IDS:
+            mana_left = 0
 
         # 用空场面 apply 只取衍生手牌，避免与完整模拟重复计伤
         try:
@@ -4404,6 +4433,10 @@ def _apply_spell_sequence_impl(
                     _CURRENT_STEP_CARD.reset(step_token)
                 res = _coerce_spell_apply_result(res)
                 _merge_step_result(total, res, defn, current_card)
+                if current_card is not None and _is_rush_minion_step(defn, current_card):
+                    from .rush_p0 import summon_living_nightmare_copy
+
+                    summon_living_nightmare_copy(fighters, current_card, gs)
                 if res.broke_enemy_hero_shield:
                     enemy_shield = False
                 if played_eid is not None:
@@ -4428,6 +4461,8 @@ def _apply_spell_sequence_impl(
 
                 if mana_left is not None and not mana_paid:
                     mana_left -= cost + finale_filler_gap
+                    if step_cid in CONSUME_ALL_MANA_IDS:
+                        mana_left = 0
                 if mana_left is not None and res.mana_crystal_gain > 0:
                     mana_left += res.mana_crystal_gain
                 if not mana_paid:

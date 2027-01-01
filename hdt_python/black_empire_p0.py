@@ -126,6 +126,7 @@ _CUSTOM_BC_IDS = frozenset({
     "BE_303",  # 灼拳智者 — 亮边才全敌 4
     "BE_171",  # 威能恐魔 — 亮边才召唤复制
     "BE_151",  # 库区守卫 — 相邻随从 +2/+2
+    "BE_287",  # 戈霍恩 — 逐点偷取生命值最低的敌人（不计护甲）
 })
 
 
@@ -203,9 +204,13 @@ def _apply_clockwork_boars(t, f, *, mult=1, **_kw) -> SpellApplyResult:
 def _apply_cthun_wrath(
     t, f, *, mult=1, enemy_shield=False, rng=None, **_kw,
 ) -> SpellApplyResult:
-    """克苏恩的愤怒：7 点伤害随机分到所有敌人（含英雄）。"""
+    """克苏恩的愤怒：6 点伤害随机分到所有敌人（含英雄）。
+
+    卡牌数据写 7，但实战日志 12 次施放全部是 6 段各 1 点（2026-12-24 ~ 2027-01-01），以日志为准；
+    三倍时按 18。
+    """
     return _apply_random_split_damage(
-        t, f, 7 * max(int(mult), 1),
+        t, f, 6 * max(int(mult), 1),
         enemy_shield=enemy_shield, rng=rng, include_enemy_hero=True,
     )
 
@@ -659,7 +664,7 @@ def board_yshaarj_activation_plays(gs, player_id: int, available_mana: int) -> l
 def _apply_watch_over(
     t, f, *, mult=1, enemy_shield=False, rng=None, **_kw,
 ) -> SpellApplyResult:
-    """凌空守望：斩杀线取愤怒（随机 7）+ 领域（随机两随从 +2/+2）。"""
+    """凌空守望：斩杀线取愤怒（随机 6）+ 领域（随机两随从 +2/+2）。"""
     total = SpellApplyResult()
     _merge_spell_result(total, _apply_cthun_wrath(
         t, f, mult=mult, enemy_shield=enemy_shield, rng=rng,
@@ -820,6 +825,99 @@ def _apply_vaultkeeper(t, f, *, mult=1, card=None, **_kw) -> SpellApplyResult:
     return SpellApplyResult()
 
 
+GHUUN_IDS = frozenset({"BE_287"})
+GHUUN_BASE_STEAL = 6
+
+
+def ghuun_steal_amount(card) -> int:
+    """戈霍恩手牌上的偷取总量：TAG_SCRIPT_DATA_NUM_1（每用一个鲜血符文都会提高），缺省 6。"""
+    if card is None:
+        return GHUUN_BASE_STEAL
+    raw = (getattr(card, "tags", {}) or {}).get("TAG_SCRIPT_DATA_NUM_1")
+    try:
+        n = int(raw or 0)
+    except (TypeError, ValueError):
+        n = 0
+    return n if n > 0 else GHUUN_BASE_STEAL
+
+
+def blood_runes_played_in_line(gs, spent_hand_ids, *, exclude=None) -> int:
+    """本条斩杀线里已先打出的手牌的鲜血符文总数（COST_BLOOD，吞噬这类 2 个算 2）。
+
+    戈霍恩手牌标签要等那张牌真正打出才更新，线内先打的符文牌须自己加上。
+    """
+    if gs is None or not spent_hand_ids:
+        return 0
+    total = 0
+    for eid in spent_hand_ids:
+        if exclude is not None and eid == exclude:
+            continue
+        ent = gs.entities.get(eid) if hasattr(gs, "entities") else None
+        if ent is None:
+            continue
+        try:
+            total += max(0, int(ent.tags.get("COST_BLOOD", 0) or 0))
+        except (TypeError, ValueError):
+            continue
+    return total
+
+
+def _apply_ghuun(
+    t, f, *, mult=1, card=None, gs=None, player_id=None, opponent_hero_hp=None,
+    spent_hand_ids=None, **_kw,
+) -> SpellApplyResult:
+    """戈霍恩 BE_287：战吼从生命值最低的敌人处偷取总计 N 点生命值。
+
+    实战（2027-01-01）：逐点结算，每点都挑当时生命值最低的敌人（英雄只比生命，不含护甲），
+    以 -1 生命值附魔扣上限——不是伤害，护甲 / 圣盾都挡不住，随从扣到 0 即死亡（触发亡语）。
+    英雄生命被偷光即斩杀；未偷光时每点照常压低 1 点有效血。
+    """
+    from .combat_sim import unit_is_dormant
+    from .deathrattle import resolve_minion_death
+    from .spell_board import (
+        _hero_health_for_lowest,
+        _pick_lowest_unit,
+        _remove_dead_taunts,
+        _resolve_opponent_hero_hp,
+    )
+
+    bonus = blood_runes_played_in_line(
+        gs, spent_hand_ids, exclude=getattr(card, "entity_id", None),
+    )
+    n = (ghuun_steal_amount(card) + bonus) * max(int(mult), 1)
+    eff = opponent_hero_hp if opponent_hero_hp is not None else _resolve_opponent_hero_hp(gs, player_id)
+    hero_health = _hero_health_for_lowest(gs, player_id, eff)
+    hero = {"kind": "hero", "health": hero_health if hero_health is not None else 10**9}
+    hero_pts = 0
+    killed_hero = False
+    for _ in range(n):
+        units = [
+            u for u in t
+            if int(u.get("health", 0) or 0) > 0 and not unit_is_dormant(u)
+        ]
+        units.append(hero)
+        target = _pick_lowest_unit(units)
+        if target is None:
+            break
+        if target is hero:
+            hero_pts += 1
+            hero["health"] -= 1
+            if hero["health"] <= 0:
+                killed_hero = True
+                break
+            continue
+        target["health"] = int(target.get("health", 0) or 0) - 1
+        if target["health"] <= 0:
+            target["health"] = 0
+            resolve_minion_death(target, t, f)
+    _remove_dead_taunts(t)
+    _summon_bc_body(f, card, mult=1)
+    if killed_hero and eff is not None:
+        # 偷光生命即死亡：护甲不生效，按打掉全部有效血计
+        return SpellApplyResult(direct_face_damage=max(int(eff), hero_pts))
+    return SpellApplyResult(direct_face_damage=hero_pts)
+
+
 def _summon_bc_body(f, card, *, mult: int = 1) -> None:
     from .board_damage import hand_minion_attack, hand_minion_health
 
@@ -963,6 +1061,7 @@ def _register_custom_battlecries(zh: dict, cards: dict) -> None:
         ("BE_303", 5, "灼拳智者", _apply_scorchfist_scholar, False, "powered_all_enemies_4"),
         ("BE_171", 4, "威能恐魔", _apply_primus_of_power, False, "powered_summon_copy"),
         ("BE_151", 5, "库区守卫", _apply_vaultkeeper, False, "adjacent_+2/+2"),
+        ("BE_287", 8, "戈霍恩", _apply_ghuun, False, "steal_lowest_health"),
         # 选择一个克苏恩技能（愤怒含随机，走 MC）；子嗣需克苏恩在初始牌库（手牌发光）
         ("BE_014", 4, "克苏恩的子嗣", _make_cthun_battlecry(True), True, "cthun_choose_one_if_powered"),
         ("BE_204", 6, "滑行者巨怪", _make_cthun_battlecry(False), True, "cthun_choose_one"),

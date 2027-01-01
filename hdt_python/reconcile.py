@@ -96,6 +96,8 @@ class ActionReconciler:
         # 动作块已结束、等待紧随其后的 DEATHS 块结算完再比较
         self._awaiting: Optional[Dict[str, Any]] = None
         self._in_deaths = False
+        self._after_deaths = False
+        self._in_hero_trigger = False
 
     # ------------------------------------------------------------------ 输入
     def reset_game(self) -> None:
@@ -131,6 +133,21 @@ class ActionReconciler:
                     if "BlockType=DEATHS" in body:
                         self._in_deaths = True  # 等死亡结算完再比较
                         return
+                    if self._after_deaths and self._is_enemy_deathrattle_block(body):
+                        # 死亡结算后另起一个顶层亡语块（对手瓦格里勇士「其他瓦格里 +1/+1」），
+                        # 也算本动作的结果：等它结算完再比较。我方亡语召唤按约定不对账，不并入。
+                        self._awaiting.pop("actual_snapshot", None)
+                        m = re.search(r"cardId=(\S+) player=", body)
+                        if m and m.group(1) not in self._awaiting["opponent_triggers"]:
+                            # 对手亡语的效果不算我方这张牌的错（不一致时归「对手牌触发」）
+                            self._awaiting["opponent_triggers"].append(m.group(1))
+                        self._in_deaths = True
+                        return
+                    if not self._after_deaths and self._is_hero_attack_followup(body):
+                        # 英雄挥武器：武器掉耐久（玩家触发块）、武器「攻击后」触发排在死亡结算前面，
+                        # 仍属本次攻击，继续等后面的死亡结算 / 对手亡语（实战 2026-12-31 阿尔萨斯打瓦格里）
+                        self._in_hero_trigger = True
+                        return
                     self.flush()  # 后面不是死亡结算：现在就比较
                 self._safe(self._begin, body)
             else:
@@ -153,12 +170,54 @@ class ActionReconciler:
             if self.pending is not None:
                 self._awaiting, self.pending = self.pending, None
                 return
+            if self._in_hero_trigger:
+                self._in_hero_trigger = False
+                return
             if self._in_deaths:
-                self.flush()
+                # 死亡结算结束：先把实际场面记下来（之后的零散光环重算不算本动作），
+                # 下一个顶层块若是对手亡语触发，作废快照、等它结算完再取
+                self._in_deaths = False
+                self._after_deaths = True
+                if self._awaiting is not None:
+                    try:
+                        self._awaiting["actual_snapshot"] = self._observe_pending(self._awaiting)
+                    except Exception:
+                        self._awaiting.pop("actual_snapshot", None)
+
+    def _is_hero_attack_followup(self, body: str) -> bool:
+        """我方英雄攻击后紧跟的顶层触发：玩家实体的结算块（武器掉耐久），或我方武器的攻击后效果。"""
+        pending = self._awaiting
+        if pending is None or pending.get("kind") != "ATTACK" or "BlockType=TRIGGER" not in body:
+            return False
+        gs = self.gs
+        local = getattr(gs, "local_player_id", None)
+        hero = gs.get_hero(local) if local is not None else None
+        if hero is None or pending.get("actor_eid") != hero.entity_id:
+            return False
+        m = re.search(r"BlockType=TRIGGER Entity=(\S+)", body)
+        if not m:
+            return False
+        ent_txt = m.group(1)
+        if not ent_txt.startswith("[") and ent_txt != "GameEntity":
+            return "TriggerKeyword=TAG_NOT_SET" in body  # 玩家实体（如 LocalPlayer#0001）
+        m2 = re.search(r"Entity=\[[^\]]*? id=(\d+) [^\]]*? player=(\d+)\]", body)
+        if not m2 or int(m2.group(2)) != int(local):
+            return False
+        ent = gs.entities.get(int(m2.group(1)))
+        return ent is not None and bool(getattr(ent, "is_weapon", False))
+
+    def _is_enemy_deathrattle_block(self, body: str) -> bool:
+        if "BlockType=TRIGGER" not in body or "TriggerKeyword=DEATHRATTLE" not in body:
+            return False
+        m = re.search(r"Entity=\[[^\]]*? player=(\d+)\]", body)
+        local = getattr(self.gs, "local_player_id", None)
+        return bool(m) and local is not None and int(m.group(1)) != int(local)
 
     def flush(self) -> None:
         """立即比较等待中的动作（死亡结算结束、后面不是死亡结算、对局结束时调用）。"""
         pending, self._awaiting, self._in_deaths = self._awaiting, None, False
+        self._after_deaths = False
+        self._in_hero_trigger = False
         if pending is not None:
             self._safe(self._finish, pending)
 
@@ -392,6 +451,7 @@ class ActionReconciler:
         before_ids = {int(k) for k in before["friendly"]}
         atk_sum = hp_sum = 0
         new_cnt = new_atk = 0
+        body_skipped = False
         for f in fighters:
             if f.get("kind") != "minion" or int(f.get("health", 0) or 0) <= 0:
                 continue
@@ -401,7 +461,10 @@ class ActionReconciler:
             if eid is not None and int(eid) in before_ids:
                 atk_sum += int(f.get("atk", 0) or 0) - int(f.get("redirect_atk_delta", 0) or 0)
                 hp_sum += int(f.get("health", 0) or 0)
-            elif not (body_card_id and f.get("card_id") == body_card_id):
+            elif body_card_id and not body_skipped and f.get("card_id") == body_card_id:
+                # 只排除打出的本体一次；活体梦魇的 2/2 复制同 card_id，仍要对账
+                body_skipped = True
+            else:
                 # 只比本回合能攻击的新召唤（冲锋 / 突袭，如 DK 技能的食尸鬼）；
                 # 地标、亡语、嘲讽召唤等本回合不能攻击，不影响斩杀，不对账
                 if int(f.get("attacks_left", 0) or 0) <= 0:
@@ -494,18 +557,9 @@ class ActionReconciler:
         if pending.get("crafted") or self._crafted_minion_died(pending):
             self._skip(pending, "crafted")
             return
-        self._actor_eid = pending["actor_eid"]
-        before = dict(pending["before"])
-        before["_to_be_destroyed"] = pending["to_be_destroyed"]
-        actual = self._observe(before)
-        if pending["kind"] == "ATTACK" and "attacker_health" in pending["pred"]:
-            ent = self.gs.entities.get(pending["actor_eid"])
-            alive = (
-                ent is not None and (ent.zone or ent.tags.get("ZONE")) == "PLAY"
-                and pending["actor_eid"] not in pending["to_be_destroyed"]
-                and int(ent.tags.get("TO_BE_DESTROYED", 0) or 0) != 1
-            )
-            actual["attacker_health"] = max(0, int(ent.current_health)) if alive else 0
+        actual = pending.pop("actual_snapshot", None)
+        if actual is None:
+            actual = self._observe_pending(pending)
         diffs = self._diff(pending, pending["pred"], actual)
         counter = self._card_counter(pending["card_id"])
         counter["checked"] += 1
@@ -523,6 +577,22 @@ class ActionReconciler:
             counter["mismatched"] += 1
             self.stats["mismatched"] += 1
         self._report(pending, actual, diffs)
+
+    def _observe_pending(self, pending: Dict[str, Any]) -> Dict[str, Any]:
+        """读取动作结算后的实际场面（含攻击方剩余血量）。"""
+        self._actor_eid = pending["actor_eid"]
+        before = dict(pending["before"])
+        before["_to_be_destroyed"] = pending["to_be_destroyed"]
+        actual = self._observe(before)
+        if pending["kind"] == "ATTACK" and "attacker_health" in pending["pred"]:
+            ent = self.gs.entities.get(pending["actor_eid"])
+            alive = (
+                ent is not None and (ent.zone or ent.tags.get("ZONE")) == "PLAY"
+                and pending["actor_eid"] not in pending["to_be_destroyed"]
+                and int(ent.tags.get("TO_BE_DESTROYED", 0) or 0) != 1
+            )
+            actual["attacker_health"] = max(0, int(ent.current_health)) if alive else 0
+        return actual
 
     def _crafted_minion_died(self, pending: Dict[str, Any]) -> bool:
         """死掉的随从是拼装产物（CRAFTABLE_OUTPUT_POWER）：亡语被拼装改过、效果不固定，不对账。"""

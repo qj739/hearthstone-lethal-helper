@@ -78,7 +78,50 @@ def test_comparison_waits_for_deaths_block():
     rec.on_line(DEATHS)
     gs.get_entity(2).damage = 6
     rec.on_line(END)
+    # 死亡结算后先记下快照，等下一个顶层块（可能是对手亡语）再比较
+    gs.get_entity(2).damage = 0  # 之后的零散变化不算本动作
+    rec.flush()
     assert rec.stats["matched"] == 1, rec.stats
+
+
+def test_enemy_deathrattle_block_after_deaths_is_waited_for():
+    """死亡结算后另起的对手亡语块（瓦格里勇士「其他瓦格里 +1/+1」）也归本动作，并登记为对手牌触发。"""
+    gs = _gs()
+    _hand_spell(gs, 30, 1, "CS2_029", 4)
+    rec = _rec(gs)
+    rec.on_line(_play(30, "CS2_029", OPP_HERO))
+    rec.on_line(END)
+    rec.on_line(DEATHS)
+    rec.on_line(END)
+    valk = _entity("瓦格里勇士", 71, "PLAY", "TTN_470t", 2)
+    rec.on_line(GS + f"BLOCK_START BlockType=TRIGGER Entity={valk} EffectCardId= EffectIndex=0 "
+                "Target=0 SubOption=-1 TriggerKeyword=DEATHRATTLE\n")
+    gs.get_entity(2).damage = 6  # 亡语块里才结算完
+    rec.on_line(END)
+    rec.flush()
+    assert rec.stats["matched"] == 1, (rec.stats, rec.mismatches)
+
+
+def test_hero_weapon_triggers_before_deaths_are_waited_for():
+    """英雄挥武器：玩家触发块（掉耐久）和武器攻击后触发排在死亡结算前面，仍等死亡结算和对手亡语。"""
+    gs = _gs()
+    w = gs.get_entity(17)
+    w.cardtype = "WEAPON"; w.controller = 1; w.zone = "PLAY"; w.card_id = "VAC_921"
+    w.tags.update({"ZONE": "PLAY", "ATK": 3, "DURABILITY": 3, "CARDTYPE": "WEAPON"})
+    hero_eid = gs.get_hero(1).entity_id
+    rec = _rec(gs)
+    pending = {"kind": "ATTACK", "actor_eid": hero_eid}
+    rec._awaiting = pending
+    player_trig = GS + ("BLOCK_START BlockType=TRIGGER Entity=LocalPlayer#0001 EffectCardId= "
+                        "EffectIndex=-1 Target=0 SubOption=-1 TriggerKeyword=TAG_NOT_SET\n")
+    weapon_trig = GS + (f"BLOCK_START BlockType=TRIGGER Entity={_entity('沙滩排槌', 17, 'PLAY', 'VAC_921', 1, 0)} "
+                        "EffectCardId= EffectIndex=0 Target=0 SubOption=-1 TriggerKeyword=TAG_NOT_SET\n")
+    assert rec._is_hero_attack_followup(player_trig.split(GS, 1)[1].strip())
+    assert rec._is_hero_attack_followup(weapon_trig.split(GS, 1)[1].strip())
+    # 随从攻击不适用
+    rec._awaiting = {"kind": "ATTACK", "actor_eid": 999}
+    assert not rec._is_hero_attack_followup(weapon_trig.split(GS, 1)[1].strip())
+    rec._awaiting = None
 
 
 def test_next_non_deaths_block_flushes():
@@ -204,6 +247,7 @@ def test_poisonous_kill_resolved_in_deaths_block():
         gs.get_entity(eid).zone = "GRAVEYARD"
         gs.get_entity(eid).tags["ZONE"] = "GRAVEYARD"
     rec.on_line(END)
+    rec.flush()
     assert rec.stats["matched"] == 1, (rec.stats, rec.mismatches)
 
 
@@ -242,6 +286,7 @@ def test_reborn_enemy_counts_as_dead():
         gs.get_entity(eid).tags["ZONE"] = "GRAVEYARD"
     _minion(gs, 21, 2, 1, 1, card_id="TIME_058")  # 复生出来的新实体
     rec.on_line(END)
+    rec.flush()
     assert rec.stats["matched"] == 1, (rec.stats, rec.mismatches)
 
 

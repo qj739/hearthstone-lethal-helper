@@ -108,16 +108,16 @@ def test_cthun_eye_no_activation_after_attacking():
 
 
 def test_cthun_eye_used_glare_not_offered():
-    # 凝视(3) 用过了：剩愤怒（随机 7，可能打不死嘲讽）和领域，不能稳斩
+    # 凝视(3) 用过了：剩愤怒（随机 6，可能打不死嘲讽）和领域，不能稳斩
     face, prob, note = _lethal(_eye_board(6, used=(3,)))
     assert prob < 0.95, (face, prob, note)
 
 
 def test_cthun_eye_tripled_wrath_goes_face():
-    # 三倍愤怒：21 点随机分配；对方无随从时全部打脸。场上 6/6 + 21 > 20
-    face, prob, note = _lethal(_eye_board(27, taunt=False, tripled=True))
-    assert face >= 27 and prob >= 0.95, (face, prob, note)
-    face, prob, note = _lethal(_eye_board(27, taunt=False, tripled=False))
+    # 三倍愤怒：18 点随机分配（实战单倍 6）；对方无随从时全部打脸。场上 6/6 + 18 = 24
+    face, prob, note = _lethal(_eye_board(24, taunt=False, tripled=True))
+    assert face >= 24 and prob >= 0.95, (face, prob, note)
+    face, prob, note = _lethal(_eye_board(24, taunt=False, tripled=False))
     assert prob == 0.0, (face, prob, note)
 
 

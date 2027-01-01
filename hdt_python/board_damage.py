@@ -402,7 +402,8 @@ def is_exhausted(entity: "Entity") -> bool:
         return True
 
     if _minion_summoned_this_turn(entity):
-        if (has_charge(entity) or has_rush(entity)) and used == 0:
+        # 风怒突袭/冲锋当回合可攻击两次（实战 2027-01-01 泰坦猛击者突袭第二刀）
+        if (has_charge(entity) or has_rush(entity)) and used < per_turn:
             return False
         return True
 

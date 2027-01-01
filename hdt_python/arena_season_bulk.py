@@ -372,6 +372,9 @@ def _classify_battlecry(text: str) -> _SpellSpec:
     # 「已摧毁的武器」回手/再装备 ≠ 消灭敌方随从
     if "destroyed weapon" in bc:
         return _SpellSpec("noop", note="复原武器")
+    # 末世之兆等：摧毁的是牌库里的牌，不是场上随从（2027-01-01 对账）
+    if re.search(r"destroy (?:the )?(?:top|bottom) \d+ cards?|cards? (?:of|in|from) (?:the |your |your opponent'?s |the enemy )?deck", bc):
+        return _SpellSpec("noop", note="摧毁牌库")
     if "destroy" in bc:
         return _SpellSpec("destroy_enemy")
     if "deal" in bc and dmg:

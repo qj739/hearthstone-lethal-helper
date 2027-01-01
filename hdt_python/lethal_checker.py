@@ -3513,7 +3513,7 @@ class LethalChecker:
         否则会把「武器+爪子+技能」线剪掉造成假漏斩。
         法术用 trim 估计（随机牌偏高默认）；trim=0 功能牌加宽松余量。
         """
-        from .spell_board import spell_estimate_trim_damage
+        from .spell_board import CONSUME_ALL_MANA_IDS, spell_estimate_trim_damage
 
         board = self._estimate_fighters_face_upper(fighters)
         et = self._board_end_turn_face(player_id, defender_shield)
@@ -3523,6 +3523,11 @@ class LethalChecker:
         spell = int(extra_spell_face or 0) + int(hp_direct or 0)
         utility_slack = 0
         for defn, _cost, card in seq:
+            cid = getattr(card, "card_id", None) or (defn.card_ids[0] if defn.card_ids else "")
+            if cid in CONSUME_ALL_MANA_IDS:
+                # 禁忌之果：英雄攻击 = 剩余法力，上界取全部可用法力
+                spell += max(0, int(self._available_mana(player_id) or 0))
+                continue
             dmg = spell_estimate_trim_damage(
                 card, defn, gs=self.game_state, player_id=player_id,
             )
@@ -5841,6 +5846,8 @@ class LethalChecker:
                     "rush": card.entity.tags.get("RUSH", 0) == 1,
                     "stealth": card.entity.tags.get("STEALTH", 0) == 1,
                     "dormant": is_dormant(card.entity, self.game_state),
+                    # 纯净龙巢等「不可被影响」：友方群体增益（栽培）也不加（2027-01-01 对账）
+                    "untouchable": card.entity.tags.get("UNTOUCHABLE", 0) == 1,
                     "silenced": is_silenced(card.entity),
                     "from_hero_power": from_hp,
                     "stolen_turn": stolen_turn,
@@ -5971,6 +5978,7 @@ class LethalChecker:
                     "rush": ent.tags.get("RUSH", 0) == 1,
                     "stealth": ent.tags.get("STEALTH", 0) == 1,
                     "dormant": is_dormant(ent, self.game_state),
+                    "untouchable": ent.tags.get("UNTOUCHABLE", 0) == 1,
                     "silenced": is_silenced(ent),
                     "from_hero_power": from_hp,
                     "stolen_turn": is_potion_madness_stolen(

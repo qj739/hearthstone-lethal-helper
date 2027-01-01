@@ -68,6 +68,43 @@ def _summon_rush_fighter(
     )
 
 
+# 黑暗之赐「活体梦魇」：打出时召唤一个它的 2/2 复制（复制保留突袭与自身文字效果）
+LIVING_NIGHTMARE_GIFT_PREFIX = "EDR_100t5"
+# 复制的 2/2 仍带本体文字加攻：生气的冥狱之犬「你的回合 +4 攻」（实战 2027-01-01：复制 6/2）
+_NIGHTMARE_COPY_ATK_BONUS = {"TTN_713": 4}
+
+
+def has_living_nightmare_gift(gs, card) -> bool:
+    if gs is None or card is None:
+        return False
+    eid = getattr(card, "entity_id", None)
+    ref = (getattr(card, "tags", {}) or {}).get("HAS_DARK_GIFT")
+    if ref is not None:
+        try:
+            gift = gs.entities.get(int(ref))
+        except (TypeError, ValueError):
+            gift = None
+        if gift is not None and (gift.card_id or "").startswith(LIVING_NIGHTMARE_GIFT_PREFIX):
+            return True
+    for e in gs.entities.values():
+        if (e.card_id or "").startswith(LIVING_NIGHTMARE_GIFT_PREFIX) and e.tags.get("ATTACHED") == eid:
+            return True
+    return False
+
+
+def summon_living_nightmare_copy(fighters, card, gs) -> bool:
+    """突袭随从带活体梦魇：再召唤一个 2/2 突袭复制。返回是否召唤。"""
+    from .spell_board import friendly_board_has_room
+
+    if not has_living_nightmare_gift(gs, card):
+        return False
+    if not friendly_board_has_room(fighters):
+        return False
+    cid = getattr(card, "card_id", None) or ""
+    _summon_rush_fighter(fighters, 2 + _NIGHTMARE_COPY_ATK_BONUS.get(cid, 0), 2, cid)
+    return True
+
+
 def _summon_from_hand_card(
     fighters: List[dict],
     card: Optional["Entity"],

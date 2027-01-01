@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""凌空守望：克苏恩的愤怒 7 点随机 + 克苏恩的领域 +2/+2。"""
+"""凌空守望：克苏恩的愤怒 6 点随机 + 克苏恩的领域 +2/+2。"""
 from __future__ import annotations
 
 import random
@@ -26,7 +26,7 @@ def test_watch_over_buffs_and_can_face():
     res = defn.apply(
         taunts, fighters, mult=1, enemy_shield=False, rng=random.Random(0),
     )
-    assert res.direct_face_damage == 7
+    assert res.direct_face_damage == 6
     atks = sorted(u["atk"] for u in fighters)
     assert atks == [3, 6]
 

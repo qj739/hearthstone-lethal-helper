@@ -808,8 +808,12 @@ def _apply_end_turn_def(
         return total
     atk = _entity_std_atk(entity) if defn.uses_self_atk else defn.amount
     if defn.kind == EtKind.ATTACK_LOWEST_ENEMY:
+        from .spell_board import _hero_health_for_lowest
+
+        # 「生命值最低的敌人」不含护甲
         return _attack_lowest_enemy_face(
-            atk, enemy_board, defender_shield, hero_health=hero_health,
+            atk, enemy_board, defender_shield,
+            hero_health=_hero_health_for_lowest(game_state, player_id, hero_health),
         )
     if defn.kind == EtKind.ATTACK_RANDOM_MINION_OVERFLOW:
         return _attack_random_minion_overflow_face(

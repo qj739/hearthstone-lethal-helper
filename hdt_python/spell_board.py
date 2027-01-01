@@ -4444,6 +4444,13 @@ def _apply_spell_sequence_impl(
                     from .rush_p0 import summon_living_nightmare_copy
 
                     summon_living_nightmare_copy(fighters, current_card, gs)
+                # 奥丁：这一步获得的护甲（法术 / 战吼 / 技能 / 地标 / 场上施法触发）转成英雄攻击
+                from .odyn_p0 import odyn_after_step
+
+                odyn_after_step(
+                    fighters, current_card, step_cid, gs=gs, player_id=player_id,
+                    next_turn_preview=next_turn_preview,
+                )
                 if res.broke_enemy_hero_shield:
                     enemy_shield = False
                 if played_eid is not None:

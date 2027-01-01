@@ -167,3 +167,83 @@ def test_equip_keeps_hero_attack_bonus():
     _equip(fighters, 3, 4, "TTN_467")
     weapons = [f for f in fighters if f.get("kind") == "weapon"]
     assert len(weapons) == 1 and weapons[0]["atk"] == 6, fighters
+
+
+# ---------------------------------------------------------------- 奥丁：所有获得护甲的渠道
+
+from hdt_python.armor_text import armor_profile  # noqa: E402
+from test_spell_board import _hand_minion  # noqa: E402
+
+
+def _weapon3(gs):
+    w = _weapon(gs, 17, 1, "W3", 3)
+    w.atk = 3
+    w.tags["ATK"] = 3
+    return w
+
+
+def test_armor_text_profiles():
+    assert armor_profile("HERO_01bp").on_play == 2
+    assert armor_profile("HERO_06bp").on_play == 1
+    assert armor_profile("YOG_502t").on_play == 3          # 获得 3 点护甲，然后……
+    assert armor_profile("BAR_535").deathrattle == 5        # 厚皮科多兽
+    assert armor_profile("TTN_466").on_damage_dealt         # 米诺陶牛头人
+    assert armor_profile("TTN_467").on_hero_attack == 4     # 匠人之锤
+    assert armor_profile("ULD_709").on_hero_attack == 5     # 重甲暴徒
+    assert armor_profile("ETC_355").after_armor_extra == 2  # 剃刀沼泽摇滚明星
+    # 有条件 / 衍生物文字 / 升级说明不算
+    assert armor_profile("UNG_952") is None or armor_profile("UNG_952").on_play == 0
+
+
+def test_odyn_unmodeled_armor_battlecry_minion():
+    """盾甲侍女（战吼：获得 5 点护甲）：奥丁生效时武器这一刀 +5。"""
+    gs = _gs(8, mana=5)
+    _weapon3(gs)
+    _hand_minion(gs, 30, 1, 5, 5, 5, card_id="GVG_053")
+    face, _ = _lethal(gs)
+    assert face == 3, face
+    _odyn(gs)
+    face, prob = _lethal(gs)
+    assert face == 8 and prob >= 0.95, face
+
+
+def test_odyn_druid_shapeshift_counts_armor():
+    gs = _gs(5, mana=2)
+    _weapon3(gs)
+    _hero_power(gs, 71, 1, "HERO_06bp", 2)
+    face, _ = _lethal(gs)
+    assert face == 4, face
+    _odyn(gs)
+    face, _ = _lethal(gs)
+    assert face == 5, face
+
+
+def test_odyn_board_armor_on_hero_attack_minion():
+    """场上重甲暴徒（每当你的英雄攻击时获得 5 点护甲）：这一刀 +5。"""
+    gs = _gs(8, mana=0)
+    _weapon3(gs)
+    _minion(gs, 20, 1, 0, 7, card_id="ULD_709")
+    _odyn(gs)
+    face, prob = _lethal(gs)
+    assert face >= 8 and prob >= 0.95, face
+
+
+def test_odyn_rockstar_adds_two_per_armor_gain():
+    """剃刀沼泽摇滚明星：全副武装 2 甲再 +2 → 武器这一刀 3 + 4。"""
+    gs = _gs(7, mana=2)
+    _weapon3(gs)
+    _minion(gs, 20, 1, 0, 3, card_id="ETC_355")
+    _hero_power(gs, 71, 1, "HERO_01bp", 2)
+    _odyn(gs)
+    face, prob = _lethal(gs)
+    assert face >= 7 and prob >= 0.95, face
+
+
+def test_odyn_minotauren_damage_gives_hero_attack():
+    """场上米诺陶牛头人 5 攻先打脸，获得 5 甲 → 英雄这一刀 3+5；总计 5 + 8 = 13。"""
+    gs = _gs(13, mana=0)
+    _weapon3(gs)
+    _minion(gs, 20, 1, 5, 5, card_id="TTN_466")
+    _odyn(gs)
+    face, prob = _lethal(gs)
+    assert face >= 13 and prob >= 0.95, face

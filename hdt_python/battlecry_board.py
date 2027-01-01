@@ -135,6 +135,10 @@ def is_assembled_minion(card) -> bool:
     return int(tags.get("ASSEMBLED_MINION", 0) or 0) == 1
 
 
+# 只在满足条件时才列入斩杀搜索的战吼随从（如只加护甲的战吼：奥丁生效时才影响斩杀）
+BATTLECRY_PLAYABLE_IF: Dict[str, object] = {}
+
+
 def hand_battlecry_minions(
     gs: "GameState", player_id: int, available_mana: int,
 ) -> List[Tuple["Entity", BoardSpellDef, int]]:
@@ -146,6 +150,9 @@ def hand_battlecry_minions(
             continue
         defn = get_battlecry_def(card.card_id or "")
         if not defn:
+            continue
+        pred = BATTLECRY_PLAYABLE_IF.get(card.card_id or "")
+        if pred is not None and not pred(gs, player_id):
             continue
         cost = hand_minion_cost(card, gs, player_id)
         if cost <= available_mana:

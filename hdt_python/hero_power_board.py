@@ -129,7 +129,14 @@ def get_hero_power_def(card_id: str) -> Optional[BoardSpellDef]:
         return BOARD_HERO_POWER[card_id]
     key = _hero_power_synthetic_key(card_id)
     if key is None:
-        return None
+        # 没建模但会获得护甲的技能（坚壁、神秘屏障等）：奥丁生效时可用
+        from .odyn_p0 import armor_hero_power_def, odyn_active
+
+        defn = armor_hero_power_def(card_id)
+        if defn is not None:
+            BOARD_HERO_POWER[card_id] = defn
+            HERO_POWER_USABLE_IF[card_id] = odyn_active
+        return defn
     return BOARD_HERO_POWER.get(key)
 
 
@@ -384,6 +391,12 @@ def apply_all_usable_hero_powers(
             enemy_shield=enemy_shield,
             gs=gs,
             player_id=player_id,
+            next_turn_preview=next_turn,
+        )
+        from .odyn_p0 import odyn_after_step
+
+        odyn_after_step(
+            fighters, entity, entity.card_id or "", gs=gs, player_id=player_id,
             next_turn_preview=next_turn,
         )
         total.direct_face_damage += int(hp_res.direct_face_damage or 0)

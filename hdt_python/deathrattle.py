@@ -394,6 +394,11 @@ def on_minion_died(
     stolen_turn（疯狂药水）亡语按我方触发。
     """
     cid = dead.get("card_id") or ""
+    if any(f is dead for f in fighters) and not dead.get("silenced"):
+        # 奥丁：友方亡语获得的护甲转成英雄攻击（厚皮科多兽、废铁魔像等）
+        from .odyn_p0 import odyn_on_friendly_death
+
+        odyn_on_friendly_death(dead, fighters)
     effect = DEATHRATTLE_BY_CARD.get(cid)
     if not effect:
         return DeathrattleResult()

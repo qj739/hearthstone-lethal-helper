@@ -983,6 +983,13 @@ class LethalChecker:
         Overlay 场攻 = 解场法术后随从/武器打脸 + 解场法术直伤（如月亮井对英雄）。
         无嘲讽且无解场法术时与 get_overlay_board().face_attack_damage_no_taunt 一致。
         """
+        from .odyn_p0 import odyn_context
+
+        # 奥丁：亡语等没有局面参数的结算点也能判断「护甲转攻击」
+        with odyn_context(self.game_state, self.game_state.local_player_id):
+            return self._overlay_board_face_damage_impl()
+
+    def _overlay_board_face_damage_impl(self) -> int:
         local = self.game_state.local_player_id
         if local is None:
             self._reset_overlay_board_breakdown(0, 0, 0, 0)
@@ -6108,6 +6115,10 @@ class LethalChecker:
                 hero, None, team_spirit_count=spirit_n,
             )
             if hero_attacks > 0 and h_atk > 0:
+                from .odyn_p0 import odyn_weapon_attack_bonus
+
+                # 奥丁 + 场上重甲暴徒：空手攻击时获得的护甲也算进这一刀
+                h_atk += odyn_weapon_attack_bonus(self.game_state, player_id, "")
                 h_fighter = {
                     "kind": "hero",
                     "atk": h_atk,
@@ -6121,6 +6132,10 @@ class LethalChecker:
                 fighters.append(h_fighter)
 
         apply_neptulon_hand_redirect(fighters)
+        # 奥丁 + 米诺陶牛头人等「造成伤害时获得等量护甲」：随从先攻击，护甲转成英雄攻击
+        from .odyn_p0 import odyn_board_damage_dealers
+
+        odyn_board_damage_dealers(fighters, self.game_state, player_id)
         return fighters
 
     @staticmethod
@@ -6370,7 +6385,18 @@ class LethalChecker:
 
         was_alive = target.get("health", 0) > 0
         hp_before = int(target.get("health", 0) or 0)
+        attacker_hp_before = int(fighter.get("health", 0) or 0)
         heal = self._apply_single_attack_core(fighter, target)
+        if (
+            fighters is not None and fighter.get("kind") == "minion"
+            and int(fighter.get("health", 0) or 0) < attacker_hp_before
+        ):
+            # 奥丁：友方随从受到伤害获得护甲（合金顾问、铸甲师等）
+            from .odyn_p0 import odyn_on_friendly_damaged
+
+            odyn_on_friendly_damaged(
+                fighter, fighters, self.game_state, self.game_state.local_player_id,
+            )
         if enemy_board is not None and int(target.get("health", 0) or 0) < hp_before:
             from .deathrattle import note_enemy_minion_damaged
 

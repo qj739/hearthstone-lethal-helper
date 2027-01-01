@@ -1483,6 +1483,11 @@ class PlayerBoardView:
                         w_atk += odyn_weapon_attack_bonus(
                             self.game_state, self.player_id, weapon_entity.card_id or "",
                         )
+                        from .odyn_p0 import odyn_dealer_armor
+                        # 奥丁 + 米诺陶牛头人等：随从先攻击获得的护甲转成英雄攻击
+                        w_atk += odyn_dealer_armor(
+                            minion_fighters, self.game_state, self.player_id,
+                        )
                         silenced = is_silenced(hero_entity)
                         per_turn = attacks_per_turn(hero_entity, silenced)
                         used = (
@@ -1535,7 +1540,12 @@ class PlayerBoardView:
                                 )
                                 break
                 elif self.hero.attack > 0:
-                    hits.append(self.hero.attack)
+                    from .odyn_p0 import odyn_dealer_armor, odyn_weapon_attack_bonus
+                    hits.append(
+                        self.hero.attack
+                        + odyn_weapon_attack_bonus(self.game_state, self.player_id, "")
+                        + odyn_dealer_armor(minion_fighters, self.game_state, self.player_id)
+                    )
         hits.extend(simulate_minion_face_hits(minion_fighters, secret_active=secret_active))
         return hits
 

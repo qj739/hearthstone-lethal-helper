@@ -170,6 +170,13 @@ def _equip(
     w = fighters[-1]
     if hero_bonus_atk > 0:
         w["atk"] = int(w.get("atk", 0) or 0) + hero_bonus_atk
+    if w.get("attacks_left", 0) > 0:
+        # 奥丁：英雄攻击时获得的护甲（匠人之锤、场上重甲暴徒）算进这一刀
+        from .odyn_p0 import odyn_weapon_attack_bonus
+
+        w["atk"] = int(w.get("atk", 0) or 0) + odyn_weapon_attack_bonus(
+            gs, player_id, card_id, fighters,
+        )
     if lifesteal:
         w["lifesteal"] = True
     if face_after_minion_attack:
@@ -492,13 +499,6 @@ def _apply_pluck(t, f, *, mult, **_kw):
 
 def _apply_smith_hammer(t, f, *, mult, **_kw):
     _equip(f, 3, 4, "TTN_467", mult=mult, **_kw)
-    from .odyn_p0 import odyn_weapon_attack_bonus
-
-    bonus = odyn_weapon_attack_bonus(_kw.get("gs"), _kw.get("player_id"), "TTN_467")
-    if bonus:
-        for fighter in f:
-            if fighter.get("kind") == "weapon" and fighter.get("card_id") == "TTN_467":
-                fighter["atk"] = int(fighter.get("atk", 0) or 0) + bonus
     return SpellApplyResult()
 
 

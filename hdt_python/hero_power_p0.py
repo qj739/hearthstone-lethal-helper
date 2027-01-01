@@ -93,11 +93,8 @@ def _apply_druid_shapeshift(
     next_turn_preview: bool = False,
     **_kw,
 ) -> SpellApplyResult:
-    """变形：+1 攻 +1 护甲；不提供额外攻击次数。奥丁生效时护甲再 +1 攻。"""
-    from .odyn_p0 import odyn_active
-
-    bonus = 2 if odyn_active(gs, player_id) else 1
-    return _apply_dh_claws(bonus)(
+    """变形：+1 攻 +1 护甲；不提供额外攻击次数（奥丁护甲转攻由 odyn_after_step 计入）。"""
+    return _apply_dh_claws(1)(
         t, f, mult=mult, gs=gs, player_id=player_id,
         next_turn_preview=next_turn_preview, **_kw,
     )

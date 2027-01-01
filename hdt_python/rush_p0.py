@@ -340,7 +340,25 @@ def _load_arena_rush_meta() -> List[tuple[str, int, str]]:
         items, _, _ = collect_rush()
         return [(it["cid"], it["cost"], it["name_zh"]) for it in items]
     except Exception:
-        return [(cid, 0, cid) for cid in _FALLBACK_RUSH_IDS if cid != "DRG_076"]
+        names = _zh_card_names()
+        return [
+            (cid, 0, names.get(cid, cid)) for cid in _FALLBACK_RUSH_IDS if cid != "DRG_076"
+        ]
+
+
+def _zh_card_names() -> dict:
+    """兜底清单也显示中文名（提示里不要出现卡牌代码）。"""
+    import json
+    import os
+
+    path = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "json", "cards_zhCN.json",
+    )
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return {c["id"]: c.get("name") or c["id"] for c in json.load(fh)}
+    except Exception:
+        return {}
 
 
 def _register_all_rush_minions() -> None:

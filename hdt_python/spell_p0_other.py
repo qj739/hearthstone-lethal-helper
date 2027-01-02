@@ -328,6 +328,17 @@ def _apply_pop_up_book(taunts, fighters, *, mult, enemy_shield, spell_power=0, *
 
 def _apply_living_roots(taunts, fighters, *, mult, enemy_shield, spell_power=0, **_kw,) -> SpellApplyResult:
     """活体根须：抉择 — 2 伤或两个 1/1（选场攻更高分支）。"""
+    from .spell_board import forced_choice_index
+
+    forced = forced_choice_index()
+    if forced == 0:
+        return _apply_optimal_single_target_damage(
+            taunts, fighters, _sd(2, mult=mult, spell_power=spell_power), enemy_shield=enemy_shield,
+        )
+    if forced == 1:
+        for _ in range(2 * mult):
+            _summon_friendly_fighter(fighters, 1, 1)
+        return SpellApplyResult()
     dmg_score = 0
     ts_d = deepcopy(taunts)
     fs_d = deepcopy(fighters)
@@ -338,7 +349,7 @@ def _apply_living_roots(taunts, fighters, *, mult, enemy_shield, spell_power=0, 
 
     ts_s = deepcopy(taunts)
     fs_s = deepcopy(fighters)
-    for _ in range(_sd(2, mult=mult, spell_power=spell_power)):
+    for _ in range(2 * mult):
         _summon_friendly_fighter(fs_s, 1, 1)
     summon_score = project_board_face_after_spell(ts_s, fs_s, enemy_shield) or 0
 
@@ -346,7 +357,7 @@ def _apply_living_roots(taunts, fighters, *, mult, enemy_shield, spell_power=0, 
         return _apply_optimal_single_target_damage(
             taunts, fighters, _sd(2, mult=mult, spell_power=spell_power), enemy_shield=enemy_shield,
         )
-    for _ in range(_sd(2, mult=mult, spell_power=spell_power)):
+    for _ in range(2 * mult):
         _summon_friendly_fighter(fighters, 1, 1)
     return SpellApplyResult()
 

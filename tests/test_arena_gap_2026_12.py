@@ -365,3 +365,31 @@ def test_location_takes_a_board_slot_for_summons():
     assert face >= 10 and prob >= 0.95, (face, prob)
     face, prob = _army_board(with_location=True)   # 地标占一格：只有 4 个，不能斩
     assert prob == 0.0, (face, prob)
+
+# ---------------------------------------------------------------- 雷霆之锤：攻击后打生命值最低的敌人
+
+def test_thunder_hammer_empty_board_hits_face():
+    """对方没有随从：1 攻打脸 + 3 点最低生命敌人（英雄）= 4。"""
+    gs = _gs(4, mana=4)
+    _hand_weapon(gs, 30, "TTN_725", 1, 2, 4)
+    face, prob = _lethal(gs)
+    assert face >= 4 and prob >= 0.95, (face, prob)
+
+
+def test_thunder_hammer_hits_lowest_minion_not_face():
+    """对方有 2 血随从：3 点打随从，不算打脸。"""
+    gs = _gs(4, mana=4)
+    _minion(gs, 20, 2, 1, 2, card_id="E20")
+    _hand_weapon(gs, 30, "TTN_725", 1, 2, 4)
+    face, prob = _lethal(gs)
+    assert prob < 0.95, (face, prob)
+
+
+def test_thunder_hammer_equipped_empty_board():
+    gs = _gs(4, mana=0)
+    w = _hand_weapon(gs, 30, "TTN_725", 1, 2, 4)
+    w.zone = "PLAY"
+    w.tags["ZONE"] = "PLAY"
+    gs.get_entity(1).tags["WEAPON"] = 30
+    face, prob = _lethal(gs)
+    assert face >= 4 and prob >= 0.95, (face, prob)

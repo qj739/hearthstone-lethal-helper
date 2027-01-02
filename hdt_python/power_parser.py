@@ -1194,8 +1194,13 @@ class PowerLogParser(LogWatcher):
                 self._transform_preserve_ntp[eid] = prior_ntp
         if card_id:
             entity.card_id = card_id
-        entity.damage = 0
-        entity.tags.pop("DAMAGE", None)
+        is_hero = (getattr(entity, "cardtype", None) or entity.tags.get("CARDTYPE")) == "HERO"
+        if not self._from_power_tasklist and not is_hero:
+            # 英雄变形（亚煞极形态 HERO_xx_meta 等）保留已受伤害，日志不会重发 DAMAGE。
+            # 伤害只认 GameState：PowerTaskList 滞后重放的 CHANGE_ENTITY 若清伤害，
+            # 之后它的 DAMAGE 行又被忽略，会丢掉变形后保留的伤害（历战无面者复制受伤随从）
+            entity.damage = 0
+            entity.tags.pop("DAMAGE", None)
         self.game_state.current_entity_id = eid
         self.emit("entity_updated", entity)
         self._sync_board_slot(eid)

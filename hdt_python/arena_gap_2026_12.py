@@ -334,10 +334,14 @@ def _apply_guardians_might(t, f, *, mult=1, enemy_shield=False, **_kw):
     _apply_buff_to_spell_target(f, ("fighter", i, f[i]), bonus_atk=2, bonus_health=2)
     me = f[i]
     dmg = int(me.get("atk", 0) or 0)
+    from .combat_sim import unit_is_dormant
+
+    # 休眠随从不受伤害（嗜睡巨龙等）
     for u in list(_alive_enemy_minions(t)):
-        _hit_enemy_minion(u, dmg, t, f)
+        if not unit_is_dormant(u):
+            _hit_enemy_minion(u, dmg, t, f)
     for u in _alive_friendly_minions(f):
-        if u is not me:
+        if u is not me and not unit_is_dormant(u):
             _hit_friendly_minion(u, dmg)
     _remove_dead_taunts(t)
     return SpellApplyResult()

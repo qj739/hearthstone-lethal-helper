@@ -366,7 +366,13 @@ class ActionReconciler:
 
         fighters, enemy, shield = self._sim_inputs()
         pending["pre_reborn_used"] = self._reborn_used_ids(fighters, enemy)
-        with spell_target_plan(plan):
+        from .spell_board import forced_choose_one
+
+        m_sub = re.search(r"SubOption=(-?\d+)", pending.get("line") or "")
+        sub = int(m_sub.group(1)) if m_sub else -1
+        if not int((getattr(actor, "tags", {}) or {}).get("CHOOSE_ONE", 0) or 0):
+            sub = -1
+        with spell_target_plan(plan), forced_choose_one(actor.entity_id, sub):
             res, _hp, _mana = apply_spell_sequence_with_meta(
                 enemy, fighters, [(defn, cost, actor)],
                 spell_mult=spell_effect_multiplier(gs, local), enemy_shield=shield,
@@ -401,7 +407,10 @@ class ActionReconciler:
         if opp_hero is not None and target == opp_hero.entity_id:
             one = deepcopy(attacker)
             one["attacks_left"] = 1
-            face = ck._fighters_face_damage([one], shield)
+            from .odyn_p0 import odyn_context
+
+            with odyn_context(gs, local):  # 雷霆之锤等需要局面判断「最低生命敌人」
+                face = ck._fighters_face_damage([one], shield)
             attacker["attacks_left"] = max(0, int(attacker.get("attacks_left", 1) or 1) - 1)
         else:
             tgt = next((t for t in enemy if t.get("entity_id") == target), None)

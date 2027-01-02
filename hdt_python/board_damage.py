@@ -202,6 +202,41 @@ def attached_enchantment_attack_bonus(gs: "GameState", entity: "Entity") -> int:
     return total
 
 
+@lru_cache(maxsize=1)
+def _attack_debuff_enchant_ids() -> frozenset:
+    """说明里降低攻击力 / 把攻击力设为定值的附魔（镇定「-2攻击力」等）。"""
+    import json
+    import re as _re
+
+    path = resource_path("json", "cards_zhCN.json")
+    out = set()
+    try:
+        with open(path, encoding="utf-8") as f:
+            for card in json.load(f):
+                if card.get("type") != "ENCHANTMENT":
+                    continue
+                text = card.get("text") or ""
+                if _re.search(r"-\d+(?:/[-+]?\d+)?攻击力|-\d+/-?\d+|攻击力(?:变为|改为|变成)", text):
+                    out.add(card.get("id") or "")
+    except (OSError, ValueError, TypeError):
+        pass
+    return frozenset(out)
+
+
+def attached_enchantment_has_attack_debuff(gs: "GameState", entity: "Entity") -> bool:
+    eid = entity.entity_id
+    debuffs = _attack_debuff_enchant_ids()
+    for e in list(gs.entities.values()):
+        if (e.card_id or "") not in debuffs:
+            continue
+        if int(e.tags.get("ATTACHED", 0) or 0) != eid:
+            continue
+        if entity_zone(e) in ("GRAVEYARD", "REMOVEDFROMGAME"):
+            continue
+        return True
+    return False
+
+
 @lru_cache(maxsize=4096)
 def card_display_name_zh(card_id: str, fallback: str = "") -> str:
     """cards_zhCN.json 中文名；缺失时回退 card_id 或 fallback。"""
@@ -318,7 +353,11 @@ def _std_attack(entity: "Entity", game_state: Optional["GameState"] = None) -> i
             printed = _printed_minion_attack(entity.card_id or "")
             runtime = atk
             # 严格 <：ATK 已到牌面时信任 tag（斗志有限→1 再 +光环后 ATK=3 等）
-            if printed > 0 and runtime < printed:
+            # 身上有减攻附魔（平心静气的镇定 -2 等）时 ATK 低于牌面是正常的，不能补回
+            if (
+                printed > 0 and runtime < printed
+                and not attached_enchantment_has_attack_debuff(game_state, entity)
+            ):
                 atk = max(runtime, printed + ench)
     if atk <= 0 and entity.atk > 0 and entity.atk != INFINITE_ATK:
         atk = entity.atk
@@ -1530,6 +1569,15 @@ class PlayerBoardView:
                                 )
                                 for _shot in range(n_can * shots):
                                     hits.append(1)
+                            low_dmg = int(
+                                w_fighter.get("lowest_enemy_after_attack", 0) or 0
+                            )
+                            if low_dmg > 0:
+                                from .weapon_p0 import lowest_after_attack_hits_face
+                                if lowest_after_attack_hits_face(
+                                    self.game_state, self.player_id,
+                                ):
+                                    hits.append(low_dmg)
                             w_fighter["durability"] = max(
                                 0, int(w_fighter.get("durability", 0) or 0) - 1,
                             )

@@ -205,6 +205,9 @@ def _equip(
         w["script_data_num_1"] = max(1, int(script_data_num_1 or 0) or 1) * mult
     if cannoneers_fire:
         w["cannoneers_fire"] = True
+    low = int(_weapon_meta(card_id).get("lowest_enemy_after_attack", 0) or 0)
+    if low > 0:
+        w["lowest_enemy_after_attack"] = low * mult
 
 
 # 已装备武器的攻击后效果（与 _equip 中 hand 打出一致；供 _build_fighters 挂载）
@@ -225,7 +228,19 @@ WEAPON_AFTER_ATTACK_META: dict[str, dict] = {
     # 迪斯科战槌：耐久耗尽亡语，随机友方 +N/+N（N=TAG_SCRIPT_DATA_NUM_1）
     "ETC_317": {"deathrattle_buff_friendly_from_script": True},
     "CAP_103": {"cannoneers_fire": True},
+    # 雷霆之锤：英雄攻击后对生命值最低的敌人造成 3 点伤害
+    "TTN_725": {"lowest_enemy_after_attack": 3},
 }
+
+
+def _weapon_meta(card_id: str) -> dict:
+    cid = card_id or ""
+    meta = WEAPON_AFTER_ATTACK_META.get(cid)
+    if meta is None and cid.startswith("CORE_"):
+        meta = WEAPON_AFTER_ATTACK_META.get(cid[5:])
+    if meta is None:
+        meta = WEAPON_AFTER_ATTACK_META.get("CORE_" + cid)
+    return meta or {}
 
 
 def stamp_equipped_weapon_effects(fighter: dict, card_id: str) -> None:
@@ -321,6 +336,8 @@ def after_hero_weapon_attack(
     *,
     enemy_shield: bool,
     rng: Optional[random.Random] = None,
+    gs: Optional["GameState"] = None,
+    player_id: Optional[int] = None,
 ) -> int:
     """英雄武器攻击后触发（碎骨手斧、远祖之斧、求真之锤等）。"""
     if weapon.get("kind") != "weapon" or weapon.get("health", 0) <= 0:
@@ -380,11 +397,69 @@ def after_hero_weapon_attack(
                     "can_face": True,
                 })
 
+    low = int(weapon.get("lowest_enemy_after_attack", 0) or 0)
+    if low > 0:
+        heal += _apply_lowest_after_attack(
+            taunts, fighters, low, enemy_shield=enemy_shield, rng=roll,
+            gs=gs, player_id=player_id,
+        )
+
     apply_after_attack_friendly_buffs(weapon, fighters)
 
     apply_summon_on_attack(weapon, fighters)
 
     return heal
+
+
+def _apply_lowest_after_attack(
+    taunts: List[dict],
+    fighters: List[dict],
+    damage: int,
+    *,
+    enemy_shield: bool,
+    rng: Optional[random.Random] = None,
+    gs=None,
+    player_id: Optional[int] = None,
+) -> int:
+    """雷霆之锤：对生命值最低的敌人（含英雄）造成伤害；打到英雄的计入打脸。"""
+    from .odyn_p0 import _ctx
+    from .spell_board import _apply_lowest_enemy_hits
+
+    if gs is None or player_id is None:
+        ctx = _ctx()
+        gs, player_id = ctx if ctx else (None, None)
+    pid = player_id
+    res = _apply_lowest_enemy_hits(
+        taunts, fighters, damage, hits=1, enemy_shield=enemy_shield,
+        rng=rng, gs=gs, player_id=pid,
+    )
+    face = int(res.direct_face_damage or 0)
+    if face > 0:
+        fighters.append({
+            "kind": "hero",
+            "atk": face,
+            "health": 10**9,
+            "attacks_left": 1,
+            "can_face": True,
+        })
+    return int(res.opponent_lifesteal_heal or 0)
+
+
+def lowest_after_attack_hits_face(gs, player_id) -> bool:
+    """纯场面打脸路径：对方没有可被点名的随从，或英雄生命严格最低时，伤害必打脸。"""
+    if gs is None or player_id is None:
+        return False
+    opp = gs.opponent_player_id if player_id == gs.local_player_id else gs.local_player_id
+    if opp is None:
+        return False
+    hero = gs.get_hero(opp)
+    hero_hp = int(hero.current_health) if hero is not None else 10**9
+    mins = []
+    for e in gs.get_board(opp):
+        if e.current_health <= 0 or (e.tags or {}).get("DORMANT"):
+            continue
+        mins.append(int(e.current_health))
+    return not mins or hero_hp < min(mins)
 
 
 # --- 各武器 ---

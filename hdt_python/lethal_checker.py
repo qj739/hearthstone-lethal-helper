@@ -1582,11 +1582,19 @@ class LethalChecker:
                 continue
             if not f.get("can_face", True):
                 continue
-            aoe = int(f.get("hero_aoe_on_attack", 0) or 0)
-            if aoe <= 0:
-                continue
             n = min(f.get("attacks_left", 0), f.get("durability", 0))
-            hits.extend([aoe] * n)
+            aoe = int(f.get("hero_aoe_on_attack", 0) or 0)
+            if aoe > 0:
+                hits.extend([aoe] * n)
+            low = int(f.get("lowest_enemy_after_attack", 0) or 0)
+            if low > 0 and n > 0:
+                # 雷霆之锤：对方无随从或英雄生命最低时，攻击后 3 点必打脸
+                from .odyn_p0 import _ctx
+                from .weapon_p0 import lowest_after_attack_hits_face
+
+                ctx = _ctx()
+                if ctx and lowest_after_attack_hits_face(*ctx):
+                    hits.extend([low] * n)
         return hits
 
     @staticmethod
@@ -1687,11 +1695,19 @@ class LethalChecker:
                 continue
             if not f.get("can_face", True):
                 continue
-            aoe = int(f.get("hero_aoe_on_attack", 0) or 0)
-            if aoe <= 0:
-                continue
             n = min(f.get("attacks_left", 0), f.get("durability", 0))
-            hits.extend([aoe] * n)
+            aoe = int(f.get("hero_aoe_on_attack", 0) or 0)
+            if aoe > 0:
+                hits.extend([aoe] * n)
+            low = int(f.get("lowest_enemy_after_attack", 0) or 0)
+            if low > 0 and n > 0:
+                # 雷霆之锤：对方无随从或英雄生命最低时，攻击后 3 点必打脸
+                from .odyn_p0 import _ctx
+                from .weapon_p0 import lowest_after_attack_hits_face
+
+                ctx = _ctx()
+                if ctx and lowest_after_attack_hits_face(*ctx):
+                    hits.extend([low] * n)
         return hits
 
     @staticmethod
@@ -6418,6 +6434,7 @@ class LethalChecker:
                 from .weapon_p0 import after_hero_weapon_attack
                 heal += after_hero_weapon_attack(
                     fighter, target, enemy_board, fighters, enemy_shield=False,
+                    gs=self.game_state, player_id=self.game_state.local_player_id,
                 )
                 if fighter.get("_weapon_broke") or int(fighter.get("durability", 0) or 0) <= 0:
                     from .weapon_p0 import apply_weapon_break_deathrattle

@@ -626,6 +626,35 @@ def current_spell_target_plan() -> Optional[SpellTargetPlan]:
     return _SPELL_TARGET_PLAN.get()
 
 
+# 对账：日志里已选定的抉择分支（SubOption），有此值时抉择牌按它结算而不是挑最优分支
+_FORCED_CHOICE: contextvars.ContextVar = contextvars.ContextVar("forced_choice", default=None)
+
+
+@contextmanager
+def forced_choose_one(card_entity_id: Optional[int], index: Optional[int]):
+    token = _FORCED_CHOICE.set(
+        (card_entity_id, index) if card_entity_id is not None and index is not None and index >= 0
+        else None
+    )
+    try:
+        yield
+    finally:
+        _FORCED_CHOICE.reset(token)
+
+
+def forced_choice_index(card=None) -> Optional[int]:
+    """当前这张牌被指定的抉择分支（0=第一项），无指定返回 None。"""
+    v = _FORCED_CHOICE.get()
+    if v is None:
+        return None
+    eid, idx = v
+    if card is None:
+        card = _CURRENT_STEP_CARD.get()
+    if card is not None and getattr(card, "entity_id", None) not in (None, eid):
+        return None
+    return idx
+
+
 def forced_spell_target(card: Optional["Entity"]) -> Optional[int]:
     """当前方案给这张牌指定的目标实体 id（无方案或未指定时为 None）。"""
     plan = _SPELL_TARGET_PLAN.get()
@@ -4444,6 +4473,8 @@ def _apply_spell_sequence_impl(
                     from .rush_p0 import summon_living_nightmare_copy
 
                     summon_living_nightmare_copy(fighters, current_card, gs)
+                # 仙人掌割水工：施放它抽到的那张法术 → 本随从 +1/+2 并嘲讽
+                apply_drawn_spell_cast_bonus(fighters, current_card, gs)
                 # 奥丁：这一步获得的护甲（法术 / 战吼 / 技能 / 地标 / 场上施法触发）转成英雄攻击
                 from .odyn_p0 import odyn_after_step
 
@@ -4604,3 +4635,31 @@ def monte_carlo_spell_face(
         peak = max(peak, res.direct_face_damage)
         total += res.direct_face_damage
     return peak, total / trials
+
+# 「抽一张法术牌，如果你在本回合中施放抽到的牌，则本随从获得 +A/+H」：
+# 日志里是挂在玩家身上的单回合附魔，TAG_SCRIPT_DATA_NUM_1 = 抽到的牌，CREATOR = 随从本体
+DRAWN_SPELL_CAST_BONUS = {
+    "WW_327e": (1, 2, True),   # 仙人掌割水工：+1/+2 和嘲讽
+}
+
+
+def apply_drawn_spell_cast_bonus(fighters, card, gs) -> None:
+    if card is None or gs is None or (getattr(card, "cardtype", "") or "") != "SPELL":
+        return
+    ents = getattr(gs, "entities", None) or {}
+    for e in list(ents.values()):
+        bonus = DRAWN_SPELL_CAST_BONUS.get(e.card_id or "")
+        if bonus is None or (e.zone or e.tags.get("ZONE")) != "PLAY":
+            continue
+        if int(e.tags.get("TAG_SCRIPT_DATA_NUM_1", 0) or 0) != card.entity_id:
+            continue
+        creator = int(e.tags.get("CREATOR", 0) or 0)
+        for f in fighters:
+            if f.get("kind") == "minion" and f.get("entity_id") == creator \
+                    and int(f.get("health", 0) or 0) > 0:
+                ba, bh, taunt = bonus
+                f["atk"] = int(f.get("atk", 0) or 0) + ba
+                f["health"] = int(f.get("health", 0) or 0) + bh
+                if taunt:
+                    f["taunt"] = True
+                break
